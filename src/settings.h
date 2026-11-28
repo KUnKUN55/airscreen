@@ -52,6 +52,7 @@ struct Settings {
     int laser_color = 0;           // laser pointer: 0 red, 1 green, 2 blue, 3 yellow
     int laser_size = 1;            // 0 small, 1 medium, 2 large
     bool check_updates = true;     // ask GitHub now and then whether a newer AirScreen is out
+    bool title_bar = false;        // the main window's Windows title bar; off so a shared window shows only the picture
     std::string update_seen;       // the newest version already announced, so each one is announced once
 };
 

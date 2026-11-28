@@ -207,6 +207,8 @@ Settings load_settings() {
             s.laser_size = v < 0 || v > 2 ? 1 : v;
         } else if (key == "CheckUpdates") {
             s.check_updates = (val == "1" || val == "true");
+        } else if (key == "TitleBar") {
+            s.title_bar = (val == "1" || val == "true");
         } else if (key == "UpdateSeen") {
             s.update_seen = val;
         }
@@ -260,6 +262,7 @@ void save_settings(const Settings &s) {
     out << "LaserColor=" << s.laser_color << "\n";
     out << "LaserSize=" << s.laser_size << "\n";
     out << "CheckUpdates=" << (s.check_updates ? 1 : 0) << "\n";
+    out << "TitleBar=" << (s.title_bar ? 1 : 0) << "\n";
     out << "UpdateSeen=" << s.update_seen << "\n";
 }
 

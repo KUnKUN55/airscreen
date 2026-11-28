@@ -43,25 +43,25 @@ enum : UINT {
     kMenuApp = 40000,    // and up: the host's app_menu(), handled by the main window
 };
 
-// Forest and cream: a warm paper ground, soft raised cream buttons, deep forest green for what is on, terracotta
-// for recording and a lit red for the laser. Calm enough to sit beside slides all lesson.
-const COLORREF kBgTop = RGB(246, 241, 232);
-const COLORREF kBgBottom = RGB(234, 226, 211);
-const COLORREF kCard = RGB(252, 249, 243);
-const COLORREF kEdge = RGB(222, 210, 190);
-const COLORREF kPlate = RGB(250, 246, 238);
-const COLORREF kPlateHot = RGB(255, 252, 246);
-const COLORREF kText = RGB(38, 52, 43);
-const COLORREF kDim = RGB(128, 114, 94);
-const COLORREF kLabel = RGB(150, 116, 82); // section headings: bark brown
-const COLORREF kOff = RGB(182, 172, 156);
-const COLORREF kAccent = RGB(46, 104, 78);
-const COLORREF kAccentHot = RGB(60, 126, 95);
-const COLORREF kOnText = RGB(250, 244, 232);
-const COLORREF kLive = RGB(64, 164, 104);
-const COLORREF kRecRed = RGB(188, 70, 48);
-const COLORREF kAmber = RGB(200, 138, 44);
-const COLORREF kLaserRed = RGB(222, 64, 52);
+// Grand rounds: white paper, pale slate buttons with hairline borders, navy for what is on, and red for one
+// meaning only: live or wrong (recording, the laser on air, a problem). Section headings are underlined tabs.
+const COLORREF kBgTop = RGB(255, 255, 255);
+const COLORREF kBgBottom = RGB(255, 255, 255);
+const COLORREF kCard = RGB(242, 245, 249);
+const COLORREF kEdge = RGB(213, 221, 232);
+const COLORREF kPlate = RGB(242, 245, 249);
+const COLORREF kPlateHot = RGB(232, 237, 244);
+const COLORREF kText = RGB(20, 33, 61);
+const COLORREF kDim = RGB(107, 120, 144);
+const COLORREF kLabel = RGB(20, 33, 61); // section tabs: navy, underlined
+const COLORREF kOff = RGB(154, 169, 191);
+const COLORREF kAccent = RGB(20, 33, 61);
+const COLORREF kAccentHot = RGB(40, 58, 96);
+const COLORREF kOnText = RGB(255, 255, 255);
+const COLORREF kLive = RGB(63, 124, 172);
+const COLORREF kRecRed = RGB(200, 16, 46);
+const COLORREF kAmber = RGB(107, 120, 144); // waiting or paused: quiet, never red
+const COLORREF kLaserRed = RGB(200, 16, 46);
 
 Gdiplus::Color gc(COLORREF c, BYTE a = 255) {
     return Gdiplus::Color(a, GetRValue(c), GetGValue(c), GetBValue(c));
@@ -123,9 +123,61 @@ std::wstring clock_text(double s) {
     return b;
 }
 
+// Public Sans when installed (the theme's face), else Segoe UI.
+const wchar_t *ui_face() {
+    static const wchar_t *face = [] {
+        LOGFONTW lf = {};
+        lf.lfCharSet = DEFAULT_CHARSET;
+        wcscpy_s(lf.lfFaceName, L"Public Sans");
+        bool found = false;
+        HDC dc = GetDC(nullptr);
+        EnumFontFamiliesExW(
+            dc, &lf, [](const LOGFONTW *, const TEXTMETRICW *, DWORD, LPARAM p) -> int {
+                *(bool *) p = true;
+                return 0;
+            },
+            (LPARAM) &found, 0);
+        ReleaseDC(nullptr, dc);
+        return found ? L"Public Sans" : L"Segoe UI";
+    }();
+    return face;
+}
+
 HFONT make_font(int px, int weight) {
     return CreateFontW(-px, 0, 0, 0, weight, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
-                       CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
+                       CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, ui_face());
+}
+
+// A thin strip of ECG paper (millimetre grid, bold every fifth line) with a navy PQRST trace: the theme's motif.
+void draw_ecg_strip(Gdiplus::Graphics &g, Gdiplus::RectF band, float cell, float stroke) {
+    Gdiplus::SolidBrush paper(Gdiplus::Color(255, 255, 247, 248));
+    g.FillRectangle(&paper, band);
+    auto mode = g.GetSmoothingMode();
+    g.SetSmoothingMode(Gdiplus::SmoothingModeNone);
+    Gdiplus::Pen fine(Gdiplus::Color(255, 246, 213, 218), 1.f), bold(Gdiplus::Color(255, 234, 163, 173), 1.f);
+    int i = 0;
+    for (float x = band.X; x <= band.GetRight(); x += cell, ++i) {
+        g.DrawLine(i % 5 == 0 ? &bold : &fine, x, band.Y, x, band.GetBottom());
+    }
+    i = 0;
+    for (float y = band.Y; y <= band.GetBottom(); y += cell, ++i) {
+        g.DrawLine(i % 5 == 0 ? &bold : &fine, band.X, y, band.GetRight(), y);
+    }
+    g.SetSmoothingMode(mode);
+    static const float beat[][2] = {{0.00f, 0.f},  {0.12f, 0.f},  {0.16f, -0.12f}, {0.20f, 0.f}, {0.27f, 0.f},
+                                    {0.29f, 0.1f}, {0.32f, -1.f}, {0.35f, 0.35f},  {0.38f, 0.f}, {0.50f, 0.f},
+                                    {0.56f, -0.22f}, {0.62f, 0.f}, {1.00f, 0.f}};
+    const int n = (int) (sizeof(beat) / sizeof(beat[0]));
+    const float base = band.Y + band.Height * 0.68f, amp = band.Height * 0.56f, bw = band.Height * 9.f;
+    std::vector<Gdiplus::PointF> pts;
+    for (float x0 = band.X - bw * 0.2f; x0 < band.GetRight(); x0 += bw) {
+        for (int k = 0; k < n; ++k) {
+            pts.push_back(Gdiplus::PointF(x0 + beat[k][0] * bw, base + beat[k][1] * amp));
+        }
+    }
+    Gdiplus::Pen trace(gc(kText), stroke);
+    trace.SetLineJoin(Gdiplus::LineJoinRound);
+    g.DrawLines(&trace, pts.data(), (INT) pts.size());
 }
 
 } // namespace
@@ -350,7 +402,7 @@ void ControlPanel::layout(HDC hdc, int width) {
     const Scene &live = host_->live_scene();
     Profile &prof = host_->profile();
     int y = pad;
-    status_rc_ = {pad, y, width - pad, y + dpi(compact ? 34 : 58)};
+    status_rc_ = {pad, y, width - pad, y + dpi(compact ? 46 : 70)};
     y = status_rc_.bottom + dpi(compact ? 10 : 14);
 
     HFONT font = make_font(dpi(13), FW_SEMIBOLD);
@@ -358,8 +410,8 @@ void ControlPanel::layout(HDC hdc, int width) {
 
     // Scenes: chips that wrap; the one on air is white.
     if (!compact) {
-        labels_.push_back({{pad, y}, L"SCENES"});
-        y += dpi(18);
+        labels_.push_back({{pad, y}, L"Scenes"});
+        y += dpi(30);
     }
     int x = pad, chip_h = dpi(30);
     for (size_t i = 0; i < prof.scenes.size(); ++i) {
@@ -391,8 +443,8 @@ void ControlPanel::layout(HDC hdc, int width) {
     // Quick buttons, as chosen in Settings, four to a row.
     std::vector<Action> quick = quick_actions();
     if (!compact) {
-        labels_.push_back({{pad, y}, L"QUICK"});
-        y += dpi(18);
+        labels_.push_back({{pad, y}, L"Quick"});
+        y += dpi(30);
     }
     const int bh = dpi(34);
     if (compact) {
@@ -494,8 +546,8 @@ void ControlPanel::layout(HDC hdc, int width) {
         }
 
         // Recording, and the laser pointer beside it: the two things reached for while actually teaching.
-        labels_.push_back({{pad, y}, L"RECORD  ·  POINT"});
-        y += dpi(18);
+        labels_.push_back({{pad, y}, L"Record  ·  point"});
+        y += dpi(30);
         const int laser_w = (inner - gap * 2) / 3;
         const int rec_inner = inner - laser_w - gap; // what is left for the recording buttons
         {
@@ -588,12 +640,13 @@ void ControlPanel::paint(HDC target) {
 
     HFONT big = make_font(dpi(compact ? 13 : 15), FW_SEMIBOLD);
     HFONT sub = make_font(dpi(12), FW_NORMAL);
-    HFONT label = make_font(dpi(10), FW_BOLD);
+    HFONT label = make_font(dpi(13), FW_SEMIBOLD);
     HFONT btn = make_font(dpi(13), FW_SEMIBOLD);
     bool on_air = st.ipad || st.computer;
     COLORREF dot = on_air ? kLive : (st.computer_wait ? kAmber : kOff);
     const int inset = dpi(compact ? 10 : 14); // text inside the status card
     const int ds = dpi(10);
+    const int strip = dpi(12); // the ECG paper along the top of the status panel
 
     // Where each laser icon goes, worked out with the button font so icon and word centre together.
     std::vector<Gdiplus::RectF> icons(buttons_.size());
@@ -628,111 +681,71 @@ void ControlPanel::paint(HDC target) {
         g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
         g.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHalf);
         Gdiplus::RectF all(0, 0, (float) cr.right, (float) cr.bottom);
-        Gdiplus::LinearGradientBrush ground(all, gc(kBgTop), gc(kBgBottom), 90.f);
+        Gdiplus::SolidBrush ground(gc(kBgTop));
         g.FillRectangle(&ground, all);
-        // A faint sprig in the top-right corner of the paper, under everything.
-        {
-            Gdiplus::Matrix m0;
-            g.GetTransform(&m0);
-            float L = (float) dpi(compact ? 46 : 74);
-            const float angles[3] = {150.f, 122.f, 176.f};
-            const float lens[3] = {1.f, 0.78f, 0.7f};
-            for (int i = 0; i < 3; ++i) {
-                g.SetTransform(&m0);
-                g.TranslateTransform((float) cr.right + (float) dpi(6), (float) dpi(-4) + (float) i * dpi(8));
-                g.RotateTransform(angles[i]);
-                float len = L * lens[i], hw = len * 0.22f;
-                Gdiplus::GraphicsPath leaf;
-                leaf.AddBezier(Gdiplus::PointF(0, 0), Gdiplus::PointF(len * 0.22f, -hw * 1.25f),
-                               Gdiplus::PointF(len * 0.7f, -hw), Gdiplus::PointF(len, 0));
-                leaf.AddBezier(Gdiplus::PointF(len, 0), Gdiplus::PointF(len * 0.7f, hw),
-                               Gdiplus::PointF(len * 0.22f, hw * 1.25f), Gdiplus::PointF(0, 0));
-                Gdiplus::SolidBrush lb(i == 1 ? Gdiplus::Color(46, 176, 132, 86) : Gdiplus::Color(40, 76, 132, 98));
-                g.FillPath(&lb, &leaf);
-            }
-            g.SetTransform(&m0);
-        }
 
-        // The status card.
+        // The status panel: flat slate, a thin strip of ECG paper along its top.
         Gdiplus::RectF card((float) status_rc_.left, (float) status_rc_.top,
                             (float) (status_rc_.right - status_rc_.left), (float) (status_rc_.bottom - status_rc_.top));
-        float card_r = (float) dpi(14);
-        soft_shadow(g, card, card_r, (float) dpi(2), Gdiplus::Color(40, 92, 70, 44));
+        const float card_r = (float) dpi(6);
         Gdiplus::SolidBrush card_b(gc(kCard));
         fill_rr(g, card, card_r, card_b);
-        {
-            Gdiplus::GraphicsPath p;
-            round_path(p, card, card_r);
-            Gdiplus::Pen edge(gc(kEdge, 160), 1.f);
-            g.DrawPath(&edge, &p);
-        }
-        // A thin band down the card's left edge in the state's colour.
         {
             Gdiplus::GraphicsPath clip;
             round_path(clip, card, card_r);
             g.SetClip(&clip);
-            Gdiplus::SolidBrush band(gc(st.recording ? (st.paused ? kAmber : kRecRed) : dot));
-            g.FillRectangle(&band, card.X, card.Y, (float) dpi(4), card.Height);
+            draw_ecg_strip(g, Gdiplus::RectF(card.X, card.Y, card.Width, (float) strip), (float) dpi(4),
+                           (float) dpi(1) * 1.2f);
             g.ResetClip();
+            Gdiplus::Pen edge(gc(kEdge), 1.f);
+            g.DrawPath(&edge, &clip);
         }
-        // The state dot, with a halo when on air.
+        // The state dot: blue on air, a quiet grey while waiting, red while recording.
         float dcx = (float) (status_rc_.left + inset) + ds * 0.5f;
-        float dcy = (float) (status_rc_.top + dpi(compact ? 17 : 19));
-        if (on_air) {
-            Gdiplus::SolidBrush halo(gc(dot, 60));
-            g.FillEllipse(&halo, dcx - ds, dcy - ds, (float) ds * 2, (float) ds * 2);
-        }
-        Gdiplus::SolidBrush dot_b(gc(dot));
+        float dcy = (float) (status_rc_.top + strip + dpi(compact ? 17 : 19));
+        Gdiplus::SolidBrush dot_b(gc(st.recording && !st.paused ? kRecRed : dot));
         g.FillEllipse(&dot_b, dcx - ds * 0.5f, dcy - ds * 0.5f, (float) ds, (float) ds);
+
+        // Section tabs: a 2 px navy underline under each heading's text (the text itself is drawn below).
+        {
+            HGDIOBJ of = SelectObject(dc, label);
+            Gdiplus::SolidBrush rule(gc(kLabel));
+            for (auto &l : labels_) {
+                SIZE sz = {};
+                GetTextExtentPoint32W(dc, l.second.c_str(), (int) l.second.size(), &sz);
+                g.FillRectangle(&rule, (float) l.first.x, (float) (l.first.y + sz.cy + dpi(2)), (float) sz.cx,
+                                (float) dpi(2));
+            }
+            SelectObject(dc, of);
+        }
 
         for (size_t i = 0; i < buttons_.size(); ++i) {
             const Button &b = buttons_[i];
             bool hot = (int) i == hot_ && b.enabled;
             bool down = hot && (int) i == pressed_;
-            Gdiplus::RectF r((float) b.rc.left, (float) b.rc.top, (float) (b.rc.right - b.rc.left),
-                             (float) (b.rc.bottom - b.rc.top));
-            float rad = b.style == Chip ? r.Height * 0.5f : (float) dpi(11);
-            COLORREF top = hot ? kPlateHot : kPlate, bottom = shade(top, 96), edge = kEdge;
-            bool raised = b.enabled;
+            Gdiplus::RectF r((float) b.rc.left, (float) b.rc.top, (float) (b.rc.right - b.rc.left - 1),
+                             (float) (b.rc.bottom - b.rc.top - 1));
+            const float rad = (float) dpi(6);
+            COLORREF fill = hot ? kPlateHot : kPlate, edge = hot ? kText : kEdge;
             if ((b.style == Chip || b.style == Toggle) && b.on) {
-                top = hot ? kAccentHot : RGB(62, 124, 94);
-                bottom = shade(kAccent, 90);
-                edge = shade(kAccent, 85);
+                fill = edge = hot ? kAccentHot : kAccent;
             } else if (b.style == Danger && b.enabled && b.on) {
-                top = hot ? RGB(214, 96, 70) : RGB(204, 84, 60);
-                bottom = shade(kRecRed, 90);
-                edge = shade(kRecRed, 85);
+                fill = edge = kRecRed; // recording: live
             } else if (b.style == Laser && b.on) {
-                // Lit: a red glow round the button, so it's plain at a glance that the pointer is live.
-                for (int k = 3; k >= 1; --k) {
-                    float e = (float) dpi(3) * (float) k;
-                    Gdiplus::SolidBrush gb(Gdiplus::Color((BYTE) (34 / k), 236, 70, 56));
-                    fill_rr(g, Gdiplus::RectF(r.X - e, r.Y - e, r.Width + e * 2, r.Height + e * 2), rad + e, gb);
-                }
-                top = hot ? RGB(246, 98, 82) : RGB(236, 84, 68);
-                bottom = RGB(192, 48, 40);
-                edge = RGB(176, 44, 36);
+                fill = edge = kLaserRed; // the laser on air: live
             } else if (!b.enabled) {
-                top = bottom = RGB(240, 234, 222);
-                raised = false;
+                fill = kBgTop;
+                edge = kEdge;
             }
             if (down) {
-                top = shade(top, 92);
-                bottom = shade(bottom, 92);
+                fill = shade(fill, 92);
             }
-            if (raised && !down) {
-                soft_shadow(g, r, rad, (float) dpi(1), Gdiplus::Color(hot ? 54 : 40, 92, 70, 44));
-                // A light lip on the top edge: the cream neumorphic lift.
-                Gdiplus::SolidBrush lip(Gdiplus::Color(200, 255, 255, 255));
-                fill_rr(g, Gdiplus::RectF(r.X, r.Y - 1.f, r.Width, r.Height), rad, lip);
-            }
-            Gdiplus::LinearGradientBrush fill(Gdiplus::RectF(r.X, r.Y - 1, r.Width, r.Height + 2), gc(top), gc(bottom),
-                                              90.f);
-            fill_rr(g, r, rad, fill);
+            Gdiplus::SolidBrush fb(gc(fill));
+            fill_rr(g, r, rad, fb);
             {
                 Gdiplus::GraphicsPath p;
                 round_path(p, r, rad);
-                Gdiplus::Pen pen(gc(edge, b.enabled ? 200 : 120), 1.f);
+                Gdiplus::Pen pen(gc(edge), 1.f);
                 g.DrawPath(&pen, &p);
             }
             if ((int) i == focus_ && keyboard_ && GetFocus() == hwnd_) {
@@ -743,7 +756,7 @@ void ControlPanel::paint(HDC target) {
                 g.DrawPath(&ring, &p);
             }
             if (b.style == Laser) {
-                draw_laser_icon(g, icons[i], b.on ? Gdiplus::Color(255, 255, 248, 240) : gc(kLaserRed),
+                draw_laser_icon(g, icons[i], b.on ? Gdiplus::Color(255, 255, 255, 255) : gc(kText),
                                 (float) dpi(2) * 0.85f);
             }
         }
@@ -764,7 +777,7 @@ void ControlPanel::paint(HDC target) {
     if (st.recording) {
         rec = (st.paused ? L"❚❚ PAUSED  " : L"● REC  ") + clock_text(st.rec_seconds);
     }
-    RECT hr = {status_rc_.left + inset + ds + dpi(10), status_rc_.top + dpi(compact ? 8 : 9),
+    RECT hr = {status_rc_.left + inset + ds + dpi(10), status_rc_.top + strip + dpi(compact ? 8 : 9),
                status_rc_.right - inset, status_rc_.bottom};
     HGDIOBJ of = SelectObject(dc, big);
     if (!rec.empty()) {
@@ -782,7 +795,7 @@ void ControlPanel::paint(HDC target) {
         COLORREF dc_col = kDim;
         if (!st.message.empty()) {
             detail = st.message;
-            dc_col = kAmber;
+            dc_col = kRecRed; // a problem: the one thing red means
         } else if (on_air || st.computer_wait) {
             if (st.ipad) {
                 detail = L"iPad: " + (st.ipad_name.empty() ? std::wstring(L"connected") : st.ipad_name);
@@ -793,7 +806,7 @@ void ControlPanel::paint(HDC target) {
         } else {
             detail = L"Mirror from the iPad, or press Computer… to share this PC";
         }
-        RECT r2 = {hr.left, status_rc_.top + dpi(31), status_rc_.right - inset, status_rc_.bottom};
+        RECT r2 = {hr.left, status_rc_.top + strip + dpi(31), status_rc_.right - inset, status_rc_.bottom};
         SetTextColor(dc, dc_col);
         DrawTextW(dc, detail.c_str(), -1, &r2, DT_LEFT | DT_TOP | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
     }
@@ -801,7 +814,7 @@ void ControlPanel::paint(HDC target) {
     SelectObject(dc, label);
     SetTextColor(dc, kLabel);
     for (auto &l : labels_) {
-        TextOutW(dc, l.first.x + dpi(2), l.first.y, l.second.c_str(), (int) l.second.size());
+        TextOutW(dc, l.first.x, l.first.y, l.second.c_str(), (int) l.second.size());
     }
 
     SelectObject(dc, btn);
@@ -814,9 +827,9 @@ void ControlPanel::paint(HDC target) {
         if ((b.style == Chip || b.style == Toggle) && b.on) {
             text = kOnText;
         } else if (b.style == Danger && b.enabled) {
-            text = b.on ? RGB(255, 248, 240) : kRecRed;
+            text = b.on ? RGB(255, 255, 255) : kText;
         } else if (b.style == Laser) {
-            text = b.on ? RGB(255, 248, 240) : kLaserRed;
+            text = b.on ? RGB(255, 255, 255) : kText;
         }
         RECT tr = b.rc;
         if (b.style == Laser) {

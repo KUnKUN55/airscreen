@@ -26,7 +26,8 @@ AirScreen turns a Windows PC into a wireless AirPlay receiver. Your iPhone lists
 - Hardware-accelerated H.264 decoding (Direct3D 11)
 - Audio plays through your default Windows output device
 - Rename the receiver, require a pairing PIN, keep the window on top, fill the screen or letterbox
-- Light and dark idle screen
+- Light and dark idle screen in a clean clinical style (white paper, navy ink, an ECG-paper strip)
+- No title bar by default, so sharing the AirScreen window in Zoom, Teams or Meet shows only the picture. Drag any empty part to move it, the edges to resize, double-click for full screen, right-click for the menu (Show title bar brings it back)
 - Closing the window quits AirScreen; settings are also in the tray icon menu
 - Optional Start with Windows: waits in the system tray, ready to mirror to
 - Tells you when a new version is out (a notification and an Update button; turn it off under Settings → Check for updates). It only asks GitHub for the latest release number and never installs anything by itself

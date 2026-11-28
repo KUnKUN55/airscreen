@@ -45,6 +45,8 @@ constexpr UINT WM_TRAY = WM_APP + 2;
 constexpr UINT WM_AIR_UPDATE = WM_APP + 3; // lParam: a new std::wstring, the version, a newline, the release page
 constexpr UINT IDM_UPDATE_GET = 40080;
 constexpr UINT IDM_UPDATE_AUTO = 40081;
+constexpr UINT IDM_TITLE_BAR = 40082;
+constexpr UINT IDM_MINIMIZE = 40083;
 constexpr UINT kTrayId = 1;
 constexpr UINT kTimerDisconnect = 2;
 constexpr UINT kTimerDrift = 3;
@@ -176,9 +178,26 @@ UINT window_dpi(HWND hwnd) {
     return dpi ? dpi : 96;
 }
 
+// The Windows title bar, when shown, matches the home screen: white paper, or navy in dark mode.
 void set_dark_title(HWND hwnd) {
-    BOOL dark = TRUE;
-    DwmSetWindowAttribute(hwnd, 20, &dark, sizeof(dark));
+    BOOL dark = g_app && g_app->settings_.dark_mode;
+    DwmSetWindowAttribute(hwnd, 20 /* DWMWA_USE_IMMERSIVE_DARK_MODE */, &dark, sizeof(dark));
+    COLORREF caption = dark ? RGB(15, 22, 38) : RGB(255, 255, 255);
+    COLORREF text = dark ? RGB(232, 238, 247) : RGB(20, 33, 61);
+    DwmSetWindowAttribute(hwnd, 35 /* DWMWA_CAPTION_COLOR */, &caption, sizeof(caption));
+    DwmSetWindowAttribute(hwnd, 36 /* DWMWA_TEXT_COLOR */, &text, sizeof(text));
+}
+
+// Without the title bar (the default), the window is only its picture: sharing it in Zoom, Teams or Meet shows
+// no caption strip. It is moved by dragging any empty part, sized from its edges, and full screen and the menu
+// are a double-click and a right-click away. Full screen has no frame anyway.
+bool frameless(const App *app) {
+    return app && !app->fullscreen && !app->settings_.title_bar;
+}
+
+void apply_title_bar(App *app) {
+    SetWindowPos(app->hwnd, nullptr, 0, 0, 0, 0,
+                 SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
 }
 
 void apply_topmost(HWND hwnd, bool on) {
@@ -377,6 +396,7 @@ void set_fullscreen(App *app, bool on) {
                      SWP_FRAMECHANGED | SWP_SHOWWINDOW);
         app->fullscreen = true;
     } else {
+        app->fullscreen = false; // first: the frame change below asks frameless() what to draw
         SetWindowLongW(app->hwnd, GWL_STYLE, app->windowed_style | WS_CLIPCHILDREN);
         SetWindowLongW(app->hwnd, GWL_EXSTYLE, app->windowed_ex);
         SetWindowPos(app->hwnd, HWND_NOTOPMOST, app->windowed_rc.left, app->windowed_rc.top,
@@ -925,6 +945,11 @@ void popup_settings_menu(App *app, POINT screen_pt, bool tray) {
     }
     append_app_items(app, m);
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(m, MF_STRING | (app->settings_.title_bar ? MF_CHECKED : 0), IDM_TITLE_BAR,
+                L"Show title bar (it shows in a shared window)");
+    if (!tray) {
+        AppendMenuW(m, MF_STRING, IDM_MINIMIZE, L"Minimize");
+    }
     AppendMenuW(m, MF_STRING, IDM_TRAY_EXIT, L"Exit");
     SetForegroundWindow(app->hwnd);
     TrackPopupMenu(m, TPM_RIGHTBUTTON | TPM_BOTTOMALIGN, screen_pt.x, screen_pt.y, 0, app->hwnd, nullptr);
@@ -1076,6 +1101,14 @@ void handle_tray_cmd(App *app, UINT id) {
             MessageBoxW(app->hwnd, L"Firewall rule added for AirScreen.", L"AirScreen", MB_OK);
         }
         break;
+    case IDM_TITLE_BAR:
+        app->settings_.title_bar = !app->settings_.title_bar;
+        airscreen::save_settings(app->settings_);
+        apply_title_bar(app);
+        break;
+    case IDM_MINIMIZE:
+        ShowWindow(app->hwnd, SW_MINIMIZE);
+        break;
     case IDM_UPDATE_GET:
         open_update_page(app);
         break;
@@ -1149,6 +1182,7 @@ void apply_hit(App *app, airscreen::UiHit hit) {
     case airscreen::UiHit::Dark:
         app->settings_.dark_mode = !app->settings_.dark_mode;
         airscreen::save_settings(app->settings_);
+        set_dark_title(app->hwnd);
         InvalidateRect(app->hwnd, nullptr, FALSE);
         break;
     default:
@@ -1170,6 +1204,12 @@ LRESULT CALLBACK video_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
     case WM_MOUSEACTIVATE:
         SetFocus(parent);
         return MA_NOACTIVATE;
+    case WM_NCHITTEST:
+        // Without a title bar the picture itself is the handle: let the main window decide (drag, edges).
+        if (frameless(g_app)) {
+            return HTTRANSPARENT;
+        }
+        break;
     case WM_MOUSEMOVE:
     case WM_LBUTTONDOWN:
     case WM_LBUTTONDBLCLK:
@@ -1214,6 +1254,61 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
         }
         return 0;
     }
+    case WM_NCCALCSIZE:
+        if (wparam && frameless(app)) {
+            // Keep the sizing frame on the sides and bottom (invisible on Windows 10 and 11) but give the caption's
+            // height back to the picture.
+            auto *p = (NCCALCSIZE_PARAMS *) lparam;
+            LONG top = p->rgrc[0].top;
+            DefWindowProcW(hwnd, msg, wparam, lparam);
+            p->rgrc[0].top = top;
+            if (IsZoomed(hwnd)) {
+                // Maximized windows hang their frame off the screen; keep the top of the picture on it.
+                UINT dpi = GetDpiForWindow(hwnd);
+                p->rgrc[0].top += GetSystemMetricsForDpi(SM_CYFRAME, dpi) + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
+            }
+            return 0;
+        }
+        break;
+    case WM_NCHITTEST:
+        if (frameless(app)) {
+            LRESULT hit = DefWindowProcW(hwnd, msg, wparam, lparam);
+            if (hit != HTCLIENT) {
+                return hit; // the side and bottom sizing borders
+            }
+            POINT pt = {GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
+            ScreenToClient(hwnd, &pt);
+            RECT rc;
+            GetClientRect(hwnd, &rc);
+            int edge = MulDiv(6, (int) GetDpiForWindow(hwnd), 96);
+            if (!IsZoomed(hwnd) && pt.y < edge) {
+                return pt.x < edge * 2 ? HTTOPLEFT : pt.x >= rc.right - edge * 2 ? HTTOPRIGHT : HTTOP;
+            }
+            // Buttons on the home screen stay buttons; everything else moves the window.
+            if (!app->live() && app->shell.hit_test(pt) != airscreen::UiHit::None) {
+                return HTCLIENT;
+            }
+            return HTCAPTION;
+        }
+        break;
+    case WM_NCLBUTTONDBLCLK:
+        if (frameless(app) && wparam == HTCAPTION) {
+            toggle_fullscreen(app); // as a double-click on the picture always did
+            return 0;
+        }
+        break;
+    case WM_NCRBUTTONDOWN:
+        if (frameless(app) && wparam == HTCAPTION) {
+            return 0; // the settings menu comes on release, instead of the window menu
+        }
+        break;
+    case WM_NCRBUTTONUP:
+        if (frameless(app) && wparam == HTCAPTION) {
+            POINT pt = {GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
+            popup_settings_menu(app, pt, false);
+            return 0;
+        }
+        break;
     case WM_GETMINMAXINFO: {
         auto *mm = (MINMAXINFO *) lparam;
         mm->ptMinTrackSize.x = 720;
