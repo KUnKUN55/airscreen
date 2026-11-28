@@ -86,6 +86,9 @@ void LaserPointer::set_on(HINSTANCE inst, bool on) {
         KillTimer(hwnd_, kTimer);
         ShowWindow(hwnd_, SW_HIDE);
     }
+    if (!on && listener_) {
+        listener_(LaserState{}); // off
+    }
 }
 
 void LaserPointer::destroy() {
@@ -271,6 +274,23 @@ void LaserPointer::tick() {
     BLENDFUNCTION bf = {AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
     UpdateLayeredWindow(hwnd_, nullptr, &dst, &sz, dc_, &src, 0, &bf, ULW_ALPHA);
     still_drawn_ = trail_.size() == 1;
+
+    if (listener_) {
+        LaserState s;
+        s.on = true;
+        s.r = c.r;
+        s.g = c.g;
+        s.b = c.b;
+        s.radius = r;
+        s.dot = p;
+        s.trail.reserve(trail_.size());
+        s.fade.reserve(trail_.size());
+        for (auto &q : trail_) {
+            s.trail.push_back(q.pt);
+            s.fade.push_back(1.0f - (std::min)(1.0f, (now - q.t) / (float) kTrailMs));
+        }
+        listener_(s);
+    }
 }
 
 } // namespace airscreen

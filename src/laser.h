@@ -2,6 +2,23 @@
 
 #include <windows.h>
 #include <deque>
+#include <functional>
+#include <vector>
+
+namespace airscreen {
+
+// Where the laser is, for drawing it into pictures that a screen capture of one window would not otherwise
+// include (only a whole display captures the laser's own window). Screen coordinates in physical pixels.
+struct LaserState {
+    bool on = false;
+    BYTE r = 255, g = 38, b = 38;
+    float radius = 7.5f; // the bright core, in pixels at the cursor's display
+    POINT dot{};
+    std::vector<POINT> trail;  // oldest first, ending at the dot
+    std::vector<float> fade;   // per trail point, 1 new .. 0 about to vanish
+};
+
+} // namespace airscreen
 
 namespace airscreen {
 
@@ -17,6 +34,8 @@ public:
     void set_on(HINSTANCE inst, bool on);
     bool on() const { return on_; }
     void destroy();
+    // Told every time the laser is redrawn, and once when it is turned off (on = false).
+    void set_listener(std::function<void(const LaserState &)> fn) { listener_ = std::move(fn); }
 
 private:
     struct Point {
@@ -36,6 +55,7 @@ private:
     std::deque<Point> trail_; // oldest first; the last one is where the dot is
     bool still_drawn_ = false; // the dot alone is on screen as it is now: nothing to redraw
     int frames_ = 0;
+    std::function<void(const LaserState &)> listener_;
 
     HDC dc_ = nullptr;
     HBITMAP bmp_ = nullptr;

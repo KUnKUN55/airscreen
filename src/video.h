@@ -2,6 +2,10 @@
 
 #include "capture.h"
 #include "studio.h"
+#include "laser.h"
+
+struct ID2D1Factory;
+struct ID2D1RenderTarget;
 
 #include <d3d11.h>
 #include <dxgi1_2.h>
@@ -58,6 +62,9 @@ public:
     bool computer_live() const { return comp_live_.load(); } // a picture has arrived
     // Called on the capture thread when the first picture arrives, and when the shared window closes or the
     // display goes away. Set once, before any capture starts.
+    // The laser pointer moved (or went off). When one window is being shared, the laser's own window is not in
+    // the capture, so it is painted into the shared picture here, wherever the mouse is over that window.
+    void set_laser(const LaserState &laser);
     void set_computer_events(std::function<void()> first, std::function<void()> closed) {
         comp_first_fn_ = std::move(first);
         comp_closed_fn_ = std::move(closed);
@@ -168,6 +175,17 @@ private:
     ID3D11ShaderResourceView *comp_srv_ = nullptr;
     int comp_w_ = 0, comp_h_ = 0, comp_mips_ = 1;
     bool comp_dirty_ = false; // needs its mips rebuilt
+    // Sharing one window: the capture as it came (comp_raw_) and a copy the laser is painted on (comp_draw_,
+    // a Direct2D target), then copied into comp_. Guarded by mu_.
+    HWND comp_window_ = nullptr;
+    ID3D11Texture2D *comp_raw_ = nullptr;
+    ID3D11Texture2D *comp_draw_ = nullptr;
+    ID2D1Factory *d2d_ = nullptr;
+    ID2D1RenderTarget *laser_rt_ = nullptr;
+    LaserState laser_;
+    bool laser_shown_ = false; // comp_ currently carries a painted laser
+    void release_laser_targets();
+    bool paint_laser_locked(); // comp_ from comp_raw_ with the laser on it; false if nothing to paint
     std::atomic<bool> comp_live_{false};
     int64_t comp_last_us_ = 0;      // capture thread only
     int64_t comp_interval_us_ = 0;  // set before capture starts

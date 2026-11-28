@@ -12,6 +12,8 @@
 #include <dxgi1_5.h>
 #include <d3dcompiler.h>
 #include <avrt.h>
+#include <d2d1.h>
+#include <dwmapi.h>
 #include <wrl/client.h>
 #include <algorithm>
 #include <vector>
@@ -22,6 +24,8 @@
 #include <chrono>
 
 #pragma comment(lib, "avrt.lib")
+#pragma comment(lib, "d2d1.lib")
+#pragma comment(lib, "dwmapi.lib")
 
 extern "C" {
 #include <libavcodec/avcodec.h>
@@ -209,6 +213,9 @@ void VideoPipeline::shutdown() {
     release(comp_srv_);
     release(comp_);
     comp_w_ = comp_h_ = 0;
+    release_laser_targets();
+    comp_window_ = nullptr;
+    release(d2d_);
     release(preview_rtv_);
     release(preview_sc_);
     preview_hwnd_ = nullptr;
@@ -431,6 +438,11 @@ bool VideoPipeline::start_computer(const CaptureTarget &target, bool cursor, int
     }
     comp_interval_us_ = max_fps > 0 ? 1000000 / max_fps - 2000 : 0;
     comp_last_us_ = 0;
+    {
+        // A whole display already shows the laser's own window; one window needs it painted in.
+        std::lock_guard<std::mutex> lock(mu_);
+        comp_window_ = target.kind == CaptureTarget::Window ? (HWND) target.window : nullptr;
+    }
     return capture_.start(
         dev, target, cursor, [this](ID3D11Texture2D *tex, int w, int h) { on_computer_frame(tex, w, h); },
         [this] {
@@ -450,6 +462,8 @@ void VideoPipeline::stop_computer() {
         release(comp_srv_);
         release(comp_);
         comp_w_ = comp_h_ = 0;
+        release_laser_targets();
+        comp_window_ = nullptr;
         preview_dirty_ = true;
     }
     request_render();
@@ -471,6 +485,7 @@ void VideoPipeline::on_computer_frame(ID3D11Texture2D *tex, int w, int h) {
         if (!comp_ || comp_w_ != w || comp_h_ != h) {
             release(comp_srv_);
             release(comp_);
+            release_laser_targets();
             int mips = 1;
             for (int m = (std::max)(w, h); m > 1; m >>= 1) {
                 ++mips;
@@ -496,13 +511,161 @@ void VideoPipeline::on_computer_frame(ID3D11Texture2D *tex, int w, int h) {
             comp_mips_ = mips;
         }
         D3D11_BOX box = {0, 0, 0, (UINT) w, (UINT) h, 1};
-        ctx_->CopySubresourceRegion(comp_, 0, 0, 0, 0, tex, 0, &box);
+        if (comp_window_ && !comp_raw_) {
+            D3D11_TEXTURE2D_DESC td = {};
+            td.Width = (UINT) w;
+            td.Height = (UINT) h;
+            td.MipLevels = 1;
+            td.ArraySize = 1;
+            td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+            td.SampleDesc.Count = 1;
+            td.Usage = D3D11_USAGE_DEFAULT;
+            if (SUCCEEDED(device_->CreateTexture2D(&td, nullptr, &comp_raw_))) {
+                td.BindFlags = D3D11_BIND_RENDER_TARGET;
+                if (FAILED(device_->CreateTexture2D(&td, nullptr, &comp_draw_))) {
+                    release(comp_raw_);
+                }
+            }
+        }
+        if (comp_window_ && comp_raw_) {
+            // Keep the picture as it came, then show it with the laser painted on if the mouse is over it.
+            ctx_->CopySubresourceRegion(comp_raw_, 0, 0, 0, 0, tex, 0, &box);
+            laser_shown_ = paint_laser_locked();
+            if (!laser_shown_) {
+                ctx_->CopySubresourceRegion(comp_, 0, 0, 0, 0, comp_raw_, 0, nullptr);
+            }
+        } else {
+            ctx_->CopySubresourceRegion(comp_, 0, 0, 0, 0, tex, 0, &box);
+        }
         comp_dirty_ = true;
         first = !comp_live_.exchange(true);
     }
     request_render();
     if (first && comp_first_fn_) {
         comp_first_fn_();
+    }
+}
+
+void VideoPipeline::release_laser_targets() {
+    release(laser_rt_);
+    release(comp_draw_);
+    release(comp_raw_);
+    laser_shown_ = false;
+}
+
+bool VideoPipeline::paint_laser_locked() {
+    if (!laser_.on || !comp_window_ || !comp_ || !comp_raw_ || !comp_draw_ || !ctx_ || comp_w_ <= 0) {
+        return false;
+    }
+    // Where the shared window is on screen: the capture of a window is its visible frame.
+    RECT b;
+    if (FAILED(DwmGetWindowAttribute(comp_window_, DWMWA_EXTENDED_FRAME_BOUNDS, &b, sizeof(b))) &&
+        !GetWindowRect(comp_window_, &b)) {
+        return false;
+    }
+    float bw = (float) (b.right - b.left), bh = (float) (b.bottom - b.top);
+    if (bw < 1 || bh < 1) {
+        return false;
+    }
+    const float sx = (float) comp_w_ / bw, sy = (float) comp_h_ / bh;
+    const float r = (std::max)(2.f, laser_.radius * sx);
+    const float glow = r * 2.6f;
+    // Nothing of the laser over the window: show the picture as it is.
+    bool any = false;
+    float m = glow / sx;
+    for (const POINT &p : laser_.trail) {
+        any = any || ((float) p.x > b.left - m && (float) p.x < b.right + m && (float) p.y > b.top - m &&
+                      (float) p.y < b.bottom + m);
+    }
+    if (!any) {
+        return false;
+    }
+    if (!d2d_ && FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_MULTI_THREADED, &d2d_))) {
+        return false;
+    }
+    if (!laser_rt_) {
+        IDXGISurface *surface = nullptr;
+        if (FAILED(comp_draw_->QueryInterface(IID_PPV_ARGS(&surface)))) {
+            return false;
+        }
+        D2D1_RENDER_TARGET_PROPERTIES props = D2D1::RenderTargetProperties(
+            D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED),
+            96.f, 96.f);
+        HRESULT hr = d2d_->CreateDxgiSurfaceRenderTarget(surface, &props, &laser_rt_);
+        surface->Release();
+        if (FAILED(hr)) {
+            return false;
+        }
+    }
+
+    ctx_->CopyResource(comp_draw_, comp_raw_);
+    auto at = [&](POINT p) { return D2D1::Point2F(((float) p.x - b.left) * sx, ((float) p.y - b.top) * sy); };
+    const float cr = laser_.r / 255.f, cg = laser_.g / 255.f, cb = laser_.b / 255.f;
+    laser_rt_->BeginDraw();
+    ID2D1SolidColorBrush *brush = nullptr;
+    laser_rt_->CreateSolidColorBrush(D2D1::ColorF(cr, cg, cb, 1.f), &brush);
+    if (brush) {
+        // The trail: newer segments wider and brighter, as on screen.
+        for (size_t i = 1; i < laser_.trail.size() && i < laser_.fade.size(); ++i) {
+            float a = laser_.fade[i - 1];
+            if (a <= 0.02f) {
+                continue;
+            }
+            brush->SetOpacity(a * 0.75f);
+            laser_rt_->DrawLine(at(laser_.trail[i - 1]), at(laser_.trail[i]), brush, r * 2.f * (0.25f + 0.75f * a));
+        }
+        brush->SetOpacity(1.f);
+    }
+    D2D1_POINT_2F c = at(laser_.dot);
+    // The soft halo, then the core and its white-hot centre.
+    D2D1_GRADIENT_STOP stops[2] = {{0.f, D2D1::ColorF(cr, cg, cb, 0.6f)}, {1.f, D2D1::ColorF(cr, cg, cb, 0.f)}};
+    ID2D1GradientStopCollection *coll = nullptr;
+    laser_rt_->CreateGradientStopCollection(stops, 2, &coll);
+    if (coll) {
+        ID2D1RadialGradientBrush *halo = nullptr;
+        laser_rt_->CreateRadialGradientBrush(D2D1::RadialGradientBrushProperties(c, D2D1::Point2F(0, 0), glow, glow),
+                                             coll, &halo);
+        if (halo) {
+            laser_rt_->FillEllipse(D2D1::Ellipse(c, glow, glow), halo);
+            halo->Release();
+        }
+        coll->Release();
+    }
+    if (brush) {
+        laser_rt_->FillEllipse(D2D1::Ellipse(c, r, r), brush);
+        brush->SetColor(D2D1::ColorF(1.f, 1.f, 1.f, 0.86f));
+        laser_rt_->FillEllipse(D2D1::Ellipse(c, r * 0.45f, r * 0.45f), brush);
+        brush->Release();
+    }
+    if (laser_rt_->EndDraw() == D2DERR_RECREATE_TARGET) {
+        release(laser_rt_);
+        return false;
+    }
+    ctx_->CopySubresourceRegion(comp_, 0, 0, 0, 0, comp_draw_, 0, nullptr);
+    return true;
+}
+
+void VideoPipeline::set_laser(const LaserState &laser) {
+    bool render = false;
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        laser_ = laser;
+        if (comp_window_ && comp_ && comp_raw_ && ctx_) {
+            if (paint_laser_locked()) {
+                laser_shown_ = true;
+                comp_dirty_ = true;
+                render = true;
+            } else if (laser_shown_) {
+                // The laser left the window or went off: put the clean picture back.
+                ctx_->CopySubresourceRegion(comp_, 0, 0, 0, 0, comp_raw_, 0, nullptr);
+                laser_shown_ = false;
+                comp_dirty_ = true;
+                render = true;
+            }
+        }
+    }
+    if (render) {
+        request_render();
     }
 }
 

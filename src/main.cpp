@@ -1766,6 +1766,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdline, int show) {
                                   [&app] { app.post_ui(airscreen::UiEvent::ComputerClosed, {}); });
         video.set_canvas(app.settings_.canvas_h);
         video.set_scene(app.live_scene_, 0);
+        // Sharing one window through "Computer…": the laser is painted into that picture too.
+        app.laser.set_listener([&video](const airscreen::LaserState &s) { video.set_laser(s); });
         InvalidateRect(app.hwnd, nullptr, FALSE);
     }
 
