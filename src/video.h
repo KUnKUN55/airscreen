@@ -65,6 +65,11 @@ public:
     // The laser pointer moved (or went off). When one window is being shared, the laser's own window is not in
     // the capture, so it is painted into the shared picture here, wherever the mouse is over that window.
     void set_laser(const LaserState &laser);
+    // Freeze: what is on air (the window, Zoom through it, the recording) holds its last picture while the
+    // teacher looks elsewhere; sources keep arriving underneath and show again on unfreeze. The voice is not
+    // touched: the recording keeps its microphone and the iPad's sound.
+    void set_frozen(bool on);
+    bool frozen() const { return frozen_.load(); }
     void set_computer_events(std::function<void()> first, std::function<void()> closed) {
         comp_first_fn_ = std::move(first);
         comp_closed_fn_ = std::move(closed);
@@ -163,6 +168,7 @@ private:
     std::atomic<bool> has_frame_{false};
     std::atomic<bool> cover_{false};
     std::atomic<bool> smooth_{false};
+    std::atomic<bool> frozen_{false};
     std::mutex mu_;
     std::function<void()> first_frame_fn_;
     Recorder *recorder_ = nullptr; // guarded by mu_

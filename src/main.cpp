@@ -216,7 +216,9 @@ void update_title(App *app) {
         t = r;
     }
     t += L"AirScreen - " + app->utf16(app->settings_.name);
-    if (app->live()) {
+    if (app->live() && app->receiver.video().frozen()) {
+        t += L" - Frozen";
+    } else if (app->live()) {
         t += L" - Live";
     } else if (app->connected) {
         t += L" - Connected";
@@ -277,11 +279,13 @@ void toggle_recording(App *app) {
         finish_recording(app, rec.last_error());
         return;
     }
-    if (!app->live()) {
-        MessageBoxW(app->dialog_owner(),
-                    L"Start mirroring from the iPad, or share the computer screen, then record.", L"AirScreen",
-                    MB_OK | MB_ICONINFORMATION);
-        return;
+    if (!app->live() && !app->receiver.video().computer_running()) {
+        // Nothing on air: record this PC on its own. Choose a display or window (the last one is offered first),
+        // put it on air, and the clip starts with its first picture.
+        app->run(airscreen::Action::ShowComputer);
+        if (!app->receiver.video().computer_running()) {
+            return; // the choice was cancelled
+        }
     }
     SYSTEMTIME st;
     GetLocalTime(&st);
@@ -447,6 +451,7 @@ void return_to_menu(App *app) {
         app->panel.refresh();
         return; // the other screen is still on air
     }
+    app->receiver.video().set_frozen(false); // nothing left on air: a freeze has nothing to hold
     set_boost(false);
     if (app->video_hwnd) {
         ShowWindow(app->video_hwnd, SW_HIDE);
@@ -650,6 +655,17 @@ void App::run(airscreen::Action a) {
     case Action::EditText:
         airscreen::edit_live_text(dialog_owner(), this);
         return;
+    case Action::Freeze: {
+        auto &v = receiver.video();
+        if (!v.frozen() && !live()) {
+            return; // nothing on air to hold
+        }
+        v.set_frozen(!v.frozen());
+        airscreen::append_log(v.frozen() ? "picture frozen" : "picture live again");
+        update_title(this);
+        panel.refresh();
+        return;
+    }
     case Action::Laser:
         laser.set_style(settings_.laser_color, settings_.laser_size);
         laser.set_on(inst, !laser.on());
@@ -705,6 +721,7 @@ airscreen::TeachStatus App::status() {
     st.rec_seconds = recording ? receiver.recorder().seconds() : 0;
     st.mic = receiver.recorder().mic_running();
     st.laser = laser.on();
+    st.frozen = v.frozen();
     st.message = message;
     return st;
 }

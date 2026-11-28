@@ -16,7 +16,7 @@ namespace {
 
 constexpr int kScene = 100; // + scene index
 constexpr int kQuick = 300; // + index into the quick buttons
-constexpr int kRec = 400, kPause = 401, kStop = 402, kPreview = 403, kEdit = 404, kMore = 405, kLaser = 406;
+constexpr int kRec = 400, kPause = 401, kStop = 402, kPreview = 403, kEdit = 404, kMore = 405, kLaser = 406, kFreeze = 407;
 constexpr UINT kTimerTick = 1;
 
 enum : UINT {
@@ -352,7 +352,7 @@ std::vector<Action> ControlPanel::quick_actions() const {
     while (std::getline(ss, k, ',') && out.size() < 8) {
         Action a = action_from_key(k);
         // The laser has its own button next to recording; a second one among the quick buttons would only crowd.
-        if (a != Action::None && a != Action::Laser) {
+        if (a != Action::None && a != Action::Laser && a != Action::Freeze) {
             out.push_back(a);
         }
     }
@@ -385,6 +385,8 @@ bool ControlPanel::action_lit(Action a, const Scene &s, const TeachStatus &st) c
         return st.paused;
     case Action::ToggleRecord:
         return st.recording;
+    case Action::Freeze:
+        return st.frozen;
     case Action::Laser:
         return st.laser;
     default:
@@ -448,9 +450,9 @@ void ControlPanel::layout(HDC hdc, int width) {
     }
     const int bh = dpi(34);
     if (compact) {
-        // One row: the first quick buttons, record, the laser and the menu.
-        int n = (int) (std::min)(quick.size(), (size_t) 3);
-        int cols = n + 3;
+        // One row: the first quick buttons, record, freeze, the laser and the menu.
+        int n = (int) (std::min)(quick.size(), (size_t) 2);
+        int cols = n + 4;
         int bw = (inner - gap * (cols - 1)) / cols;
         for (int i = 0; i < n; ++i) {
             Button b;
@@ -469,11 +471,21 @@ void ControlPanel::layout(HDC hdc, int width) {
         r.tip = st.recording ? L"Stop recording and save the clip" : L"Record what's on air";
         r.style = Danger;
         r.on = st.recording;
-        r.enabled = st.recording || st.ipad || st.computer;
+        r.enabled = true; // with nothing on air it records a screen or window of this PC
         buttons_.push_back(r);
+        Button f;
+        f.id = kFreeze;
+        f.rc = {pad + (bw + gap) * (n + 1), y, pad + (bw + gap) * (n + 1) + bw, y + bh};
+        f.label = st.frozen ? L"❚ Frozen" : L"Freeze";
+        f.tip = st.frozen ? L"Go live again   (Ctrl+Alt+F)"
+                          : L"Hold the picture on air while you look elsewhere; your voice carries on   (Ctrl+Alt+F)";
+        f.style = Toggle;
+        f.on = st.frozen;
+        f.enabled = st.frozen || st.ipad || st.computer;
+        buttons_.push_back(f);
         Button l;
         l.id = kLaser;
-        l.rc = {pad + (bw + gap) * (n + 1), y, pad + (bw + gap) * (n + 1) + bw, y + bh};
+        l.rc = {pad + (bw + gap) * (n + 2), y, pad + (bw + gap) * (n + 2) + bw, y + bh};
         l.label = L"";
         l.tip = st.laser ? L"Turn the laser pointer off   (Ctrl+Alt+L)" : L"Laser pointer   (Ctrl+Alt+L)";
         l.style = Laser;
@@ -481,7 +493,7 @@ void ControlPanel::layout(HDC hdc, int width) {
         buttons_.push_back(l);
         Button m;
         m.id = kMore;
-        m.rc = {pad + (bw + gap) * (n + 2), y, pad + inner, y + bh};
+        m.rc = {pad + (bw + gap) * (n + 3), y, pad + inner, y + bh};
         m.label = L"⋯";
         m.tip = L"More: text, layouts, computer screen, settings";
         buttons_.push_back(m);
@@ -545,25 +557,12 @@ void ControlPanel::layout(HDC hdc, int width) {
             y += bh + dpi(14);
         }
 
-        // Recording, and the laser pointer beside it: the two things reached for while actually teaching.
-        labels_.push_back({{pad, y}, L"Record  ·  point"});
+        // Recording on one row; freeze and the laser beside each other under it: what is reached for while
+        // actually teaching.
+        labels_.push_back({{pad, y}, L"Record  ·  freeze  ·  point"});
         y += dpi(30);
-        const int laser_w = (inner - gap * 2) / 3;
-        const int rec_inner = inner - laser_w - gap; // what is left for the recording buttons
-        {
-            Button l;
-            l.id = kLaser;
-            l.rc = {pad + inner - laser_w, y, pad + inner, y + bh};
-            l.label = st.laser ? L"Laser on" : L"Laser";
-            l.tip = st.laser ? L"Turn the laser pointer off   (Ctrl+Alt+L)"
-                             : L"A glowing dot follows the mouse on every display, for pointing while you teach   "
-                               L"(Ctrl+Alt+L).  Colour and size: ⋯ → Laser pointer";
-            l.style = Laser;
-            l.on = st.laser;
-            buttons_.push_back(l);
-        }
         if (st.recording) {
-            int half = (rec_inner - gap) / 2;
+            int half = (inner - gap) / 2;
             Button p;
             p.id = kPause;
             p.rc = {pad, y, pad + half, y + bh};
@@ -574,7 +573,7 @@ void ControlPanel::layout(HDC hdc, int width) {
             buttons_.push_back(p);
             Button s;
             s.id = kStop;
-            s.rc = {pad + half + gap, y, pad + rec_inner, y + bh};
+            s.rc = {pad + half + gap, y, pad + inner, y + bh};
             s.label = L"■ Stop";
             s.tip = L"Stop recording and save the clip";
             s.style = Danger;
@@ -583,13 +582,38 @@ void ControlPanel::layout(HDC hdc, int width) {
         } else {
             Button r;
             r.id = kRec;
-            r.rc = {pad, y, pad + rec_inner, y + bh};
+            r.rc = {pad, y, pad + inner, y + bh};
             r.label = L"● Record";
-            r.tip = st.ipad || st.computer ? L"Record what's on air to the Videos\\AirScreen folder"
-                                           : L"Share the iPad or the computer screen first";
+            r.tip = st.ipad || st.computer
+                        ? L"Record what's on air to the Videos\\AirScreen folder"
+                        : L"Record this PC: choose a screen or window, and recording starts (no iPad needed)";
             r.style = Danger;
-            r.enabled = st.ipad || st.computer;
             buttons_.push_back(r);
+        }
+        y += bh + gap;
+        {
+            int half = (inner - gap) / 2;
+            Button f;
+            f.id = kFreeze;
+            f.rc = {pad, y, pad + half, y + bh};
+            f.label = st.frozen ? L"❚ Frozen: go live" : L"Freeze picture";
+            f.tip = st.frozen ? L"Show the live picture again   (Ctrl+Alt+F)"
+                              : L"Hold what students see (and what is recorded) on this picture while you open "
+                                L"something else; your voice carries on   (Ctrl+Alt+F)";
+            f.style = Toggle;
+            f.on = st.frozen;
+            f.enabled = st.frozen || st.ipad || st.computer;
+            buttons_.push_back(f);
+            Button l;
+            l.id = kLaser;
+            l.rc = {pad + half + gap, y, pad + inner, y + bh};
+            l.label = st.laser ? L"Laser on" : L"Laser";
+            l.tip = st.laser ? L"Turn the laser pointer off   (Ctrl+Alt+L)"
+                             : L"A glowing dot follows the mouse on every display, for pointing while you teach   "
+                               L"(Ctrl+Alt+L).  Colour and size: ⋯ → Laser pointer";
+            l.style = Laser;
+            l.on = st.laser;
+            buttons_.push_back(l);
         }
         y += bh + dpi(14);
 
@@ -770,6 +794,9 @@ void ControlPanel::paint(HDC target) {
     } else {
         head = st.computer_wait ? L"Starting the computer screen…" : L"Not sharing yet";
     }
+    if (st.frozen) {
+        head = L"Frozen  ·  students see a still picture";
+    }
     if (st.laser) {
         head += L"  ·  laser";
     }
@@ -915,6 +942,8 @@ void ControlPanel::click(int id) {
         more_menu();
     } else if (id == kLaser) {
         host_->run(Action::Laser);
+    } else if (id == kFreeze) {
+        host_->run(Action::Freeze);
     }
     refresh();
 }

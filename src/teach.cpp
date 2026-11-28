@@ -42,6 +42,7 @@ const ActionInfo kActions[] = {
     {"preview", L"Open preview"},
     {"edittext", L"Edit text on air"},
     {"laser", L"Laser pointer on / off"},
+    {"freeze", L"Freeze the picture / go live again"},
 };
 static_assert(sizeof(kActions) / sizeof(kActions[0]) == (size_t) Action::kCount, "one entry per action");
 
@@ -107,7 +108,7 @@ std::vector<Hotkey> default_hotkeys() {
         {Action::ShowIPad, m, 'I'},         {Action::ShowComputer, m, 'C'}, {Action::ShowBoth, m, 'B'},
         {Action::ToggleSecondary, m, 'S'},  {Action::ToggleText, m, 'T'},   {Action::TogglePanel, m, 'P'},
         {Action::NextScene, m, VK_RIGHT},   {Action::PrevScene, m, VK_LEFT}, {Action::ToggleRecord, m, 'R'},
-        {Action::PauseRecord, m, VK_SPACE}, {Action::Laser, m, 'L'},
+        {Action::PauseRecord, m, VK_SPACE}, {Action::Laser, m, 'L'},      {Action::Freeze, m, 'F'},
     };
     for (int i = 0; i < 9; ++i) {
         k.push_back({(Action) ((int) Action::Scene1 + i), m, (UINT) ('1' + i)});

@@ -36,6 +36,7 @@ enum class Action {
     Preview,
     EditText,
     Laser,
+    Freeze,
     kCount
 };
 
@@ -68,6 +69,7 @@ struct TeachStatus {
     double rec_seconds = 0;
     bool mic = false;
     bool laser = false; // the laser pointer is on
+    bool frozen = false; // the output holds a still picture (the voice carries on)
     std::wstring message; // last problem worth telling (a capture that ended, a save that failed)
 };
 

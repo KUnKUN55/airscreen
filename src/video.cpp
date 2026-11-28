@@ -645,6 +645,12 @@ bool VideoPipeline::paint_laser_locked() {
     return true;
 }
 
+void VideoPipeline::set_frozen(bool on) {
+    if (frozen_.exchange(on) != on) {
+        request_render(); // on unfreeze, compose the current picture at once
+    }
+}
+
 void VideoPipeline::set_laser(const LaserState &laser) {
     bool render = false;
     {
@@ -1323,7 +1329,7 @@ void VideoPipeline::render_loop() {
         bool animating, pending;
         {
             std::lock_guard<std::mutex> lock(mu_);
-            animating = live() && studio_.animating((double) now_us() / 1e6);
+            animating = live() && !frozen_.load() && studio_.animating((double) now_us() / 1e6);
             pending = preview_pending_ && preview_sc_;
         }
         {
@@ -1420,10 +1426,15 @@ void VideoPipeline::render_once() {
     double now = (double) now_us() / 1e6;
 
     // 2. The live scene, on the 16:9 canvas.
+    // Frozen: the canvas keeps the picture it had, so the window shows it and the recording repeats it (the
+    // recorder fills a still screen with its last frame), while the sources update unseen underneath.
+    const bool frozen = frozen_.load() && studio_.canvas_srv();
     if (is_live || (previewing && preview_mode_ == PreviewLive)) {
-        studio_.render(src, now);
+        if (!frozen) {
+            studio_.render(src, now);
+        }
         // 3. Recording gets the canvas exactly as composed: no window, no controls.
-        if (is_live && recorder_ && recorder_->active()) {
+        if (is_live && !frozen && recorder_ && recorder_->active()) {
             ID3D11Texture2D *y = nullptr, *uv = nullptr;
             if (studio_.export_planes(&y, &uv)) {
                 recorder_->on_canvas(device_, ctx_, y, uv, studio_.canvas_w(), studio_.canvas_h(), now_us());
