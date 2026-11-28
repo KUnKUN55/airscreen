@@ -626,6 +626,30 @@ void ShellUi::paint_still(int w, int h, const UiView &view, int hover) {
                 right = ur.X - D(12);
             }
         }
+
+        // Open studio: the studio picture without sharing anything first (text, title cards, backgrounds, or
+        // recording this PC). Filled navy: the one primary action on this screen.
+        {
+            Font st_f(face_strong(), D(13), FontStyleRegular, UnitPixel);
+            const wchar_t *text = L"Open studio";
+            float tw = width_of(g, text, st_f);
+            float sw = D(14) + tw + D(10) + D(10) + D(14);
+            RectF sr(right - sw, head_base - D(21), sw, tile);
+            if (sr.X > x + avail * 0.42f) {
+                bool hot = hover == (int) UiHit::Studio;
+                fill_round(g, sr, D(6), hot ? Color(255, 40, 58, 96) : t.on_fill);
+                draw_line(g, text, st_f, sr.X + D(14), sr.Y + tile * 0.5f + D(13) * 0.36f, tw + 2, t.on_ink);
+                // An arrow: into the studio.
+                Pen ap(t.on_ink, D(1.6f));
+                round_pen(ap);
+                float ax = sr.GetRight() - D(14) - D(10), ay = sr.Y + tile * 0.5f;
+                g.DrawLine(&ap, ax, ay, ax + D(10), ay);
+                g.DrawLine(&ap, ax + D(6), ay - D(4), ax + D(10), ay);
+                g.DrawLine(&ap, ax + D(6), ay + D(4), ax + D(10), ay);
+                btn_rc_[5] = {(LONG) sr.X, (LONG) sr.Y, (LONG) sr.GetRight(), (LONG) sr.GetBottom()};
+                right = sr.X - D(12);
+            }
+        }
     }
     {
         Font ver_f(face_text(), D(11), FontStyleRegular, UnitPixel);
@@ -871,8 +895,9 @@ UiHit ShellUi::hit_test(POINT pt) const {
     if (PtInRect(&name_rc_, pt)) {
         return UiHit::Name;
     }
-    static const UiHit order[5] = {UiHit::Rename, UiHit::Fullscreen, UiHit::Topmost, UiHit::Pin, UiHit::Laser};
-    for (int i = 0; i < 5; ++i) {
+    static const UiHit order[6] = {UiHit::Rename, UiHit::Fullscreen, UiHit::Topmost,
+                                   UiHit::Pin,    UiHit::Laser,      UiHit::Studio};
+    for (int i = 0; i < 6; ++i) {
         if (PtInRect(&btn_rc_[i], pt)) {
             return order[i];
         }

@@ -86,7 +86,13 @@ public:
     int width() const { return width_.load(); }
     int height() const { return height_.load(); }
     bool has_frame() const { return has_frame_.load(); }
-    bool live() const { return has_frame_.load() || comp_live_.load(); }
+    bool live() const { return has_frame_.load() || comp_live_.load() || studio_open_.load(); }
+    // The studio on air with nothing shared: scenes, text and backgrounds show (and record) on their own.
+    void set_studio_open(bool on) {
+        if (studio_open_.exchange(on) != on) {
+            request_render();
+        }
+    }
 
     ID3D11Device *device() const { return device_; }
 
@@ -169,6 +175,7 @@ private:
     std::atomic<bool> cover_{false};
     std::atomic<bool> smooth_{false};
     std::atomic<bool> frozen_{false};
+    std::atomic<bool> studio_open_{false};
     std::mutex mu_;
     std::function<void()> first_frame_fn_;
     Recorder *recorder_ = nullptr; // guarded by mu_

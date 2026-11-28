@@ -16,6 +16,7 @@ enum class UiHit {
     Laser,
     Dark,
     Update,
+    Studio,
 };
 
 struct UiView {
@@ -65,7 +66,7 @@ private:
     HICON icon16_ = nullptr;
     RECT name_rc_{};
     RECT edit_rc_{};
-    RECT btn_rc_[5]{};
+    RECT btn_rc_[6]{}; // Rename, Full Screen, Always on Top, Require PIN, Laser, Open studio
     RECT dark_rc_{};
     RECT update_rc_{};
     RECT client_{};

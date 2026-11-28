@@ -47,6 +47,8 @@ constexpr UINT IDM_UPDATE_GET = 40080;
 constexpr UINT IDM_UPDATE_AUTO = 40081;
 constexpr UINT IDM_TITLE_BAR = 40082;
 constexpr UINT IDM_MINIMIZE = 40083;
+constexpr UINT IDM_STUDIO_OPEN = 40084;
+constexpr UINT IDM_STUDIO_CLOSE = 40085;
 constexpr UINT kTrayId = 1;
 constexpr UINT kTimerDisconnect = 2;
 constexpr UINT kTimerDrift = 3;
@@ -137,7 +139,8 @@ struct App : airscreen::TeachHost {
     }
 
     // Something is on air: the iPad's picture, the computer screen's, or both.
-    bool live() { return mirroring || receiver.video().computer_live(); }
+    bool studio_open = false; // the studio picture is up with nothing shared (Home → Studio)
+    bool live() { return mirroring || receiver.video().computer_live() || studio_open; }
     HWND dialog_owner() {
         if (editor.is_open() && GetForegroundWindow() == editor.hwnd()) {
             return editor.hwnd();
@@ -464,6 +467,35 @@ void return_to_menu(App *app) {
     app->panel.refresh();
     InvalidateRect(app->hwnd, nullptr, FALSE);
     UpdateWindow(app->hwnd);
+}
+
+// Home → Studio: the scene on air shows in the window with nothing shared, so text, title cards and backgrounds
+// can be shown or recorded, and screens added later from the control panel.
+void open_studio(App *app) {
+    if (app->studio_open) {
+        return;
+    }
+    app->studio_open = true;
+    app->receiver.video().set_studio_open(true);
+    airscreen::append_log("studio opened without a share");
+    show_video_surface(app);
+    if (app->settings_.panel_auto & 1) {
+        app->panel.show(false);
+    }
+}
+
+// Studio → Home. Anything still shared stays on air (the window then keeps showing it).
+void close_studio(App *app) {
+    if (!app->studio_open) {
+        return;
+    }
+    if (app->recording && !app->mirroring && !app->receiver.video().computer_running()) {
+        app->receiver.recorder().stop(); // a clip of the studio alone ends with it
+        finish_recording(app, app->receiver.recorder().last_error());
+    }
+    app->studio_open = false;
+    app->receiver.video().set_studio_open(false);
+    return_to_menu(app);
 }
 
 // The iPad stopped mirroring.
@@ -947,7 +979,12 @@ void popup_settings_menu(App *app, POINT screen_pt, bool tray) {
         AppendMenuW(m, MF_STRING, IDM_TRAY_SHOW, L"Show AirScreen");
     }
     bool computer = app->receiver.video().computer_running();
-    AppendMenuW(m, MF_STRING | (app->live() || app->recording ? 0 : MF_GRAYED), IDM_REC_TOGGLE,
+    if (app->studio_open) {
+        AppendMenuW(m, MF_STRING, IDM_STUDIO_CLOSE, L"Back to home\tEsc");
+    } else if (!app->live()) {
+        AppendMenuW(m, MF_STRING, IDM_STUDIO_OPEN, L"Open studio (no sharing needed)");
+    }
+    AppendMenuW(m, MF_STRING, IDM_REC_TOGGLE,
                 app->recording ? L"Stop recording\tCtrl+R" : L"Record clip\tCtrl+R");
     if (app->recording) {
         AppendMenuW(m, MF_STRING, IDM_REC_PAUSE,
@@ -1118,6 +1155,12 @@ void handle_tray_cmd(App *app, UINT id) {
             MessageBoxW(app->hwnd, L"Firewall rule added for AirScreen.", L"AirScreen", MB_OK);
         }
         break;
+    case IDM_STUDIO_OPEN:
+        open_studio(app);
+        break;
+    case IDM_STUDIO_CLOSE:
+        close_studio(app);
+        break;
     case IDM_TITLE_BAR:
         app->settings_.title_bar = !app->settings_.title_bar;
         airscreen::save_settings(app->settings_);
@@ -1195,6 +1238,9 @@ void apply_hit(App *app, airscreen::UiHit hit) {
         break;
     case airscreen::UiHit::Update:
         open_update_page(app);
+        break;
+    case airscreen::UiHit::Studio:
+        open_studio(app);
         break;
     case airscreen::UiHit::Dark:
         app->settings_.dark_mode = !app->settings_.dark_mode;
@@ -1457,6 +1503,8 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
             app->go_live((int) (wparam - VK_NUMPAD1));
         } else if (wparam == VK_ESCAPE && app->fullscreen) {
             set_fullscreen(app, false);
+        } else if (wparam == VK_ESCAPE && app->studio_open) {
+            close_studio(app);
         }
         return 0;
     }
