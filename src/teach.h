@@ -37,6 +37,10 @@ enum class Action {
     EditText,
     Laser,
     Freeze,
+    Countdown,   // start a countdown on screen, or stop the one running
+    WaitingRoom, // the countdown to the start of class, or start class now
+    Zoom,        // the magnifier lens on / off
+    Spotlight,   // darken all but a chosen area, or turn it off
     kCount
 };
 
@@ -70,6 +74,12 @@ struct TeachStatus {
     bool mic = false;
     bool laser = false; // the laser pointer is on
     bool frozen = false; // the output holds a still picture (the voice carries on)
+    bool zoom = false;      // the magnifier lens is up
+    bool zoom_hold = false; // hold-the-wheel-button zoom is armed
+    bool spotlight = false;
+    bool countdown = false;
+    std::wstring countdown_text; // "2:41" while it runs
+    bool waiting = false;        // the waiting room is on
     std::wstring message; // last problem worth telling (a capture that ended, a save that failed)
 };
 
@@ -107,6 +117,9 @@ public:
     // Shortcuts Windows refused (another app holds them), for the settings dialog to show.
     virtual std::wstring hotkey_problems() = 0;
     virtual HWND main_window() = 0;
+    // Classroom tools beyond on / off: hold-the-wheel-button zoom, and adding time to a running countdown.
+    virtual void set_zoom_hold(bool armed) = 0;
+    virtual void add_countdown_time(int seconds) = 0;
     // AirScreen's own settings (picture, pairing, main window, microphone) as a new popup menu; its items are
     // WM_COMMANDs for main_window(), all 40000 and up.
     virtual HMENU app_menu() = 0;

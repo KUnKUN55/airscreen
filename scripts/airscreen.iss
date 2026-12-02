@@ -66,6 +66,8 @@ Name: "firewall"; Description: "Allow AirScreen through Windows Firewall"; Group
 Filename: "netsh"; Parameters: "advfirewall firewall delete rule name=""AirScreen"""; Flags: runhidden; Tasks: firewall
 Filename: "netsh"; Parameters: "advfirewall firewall add rule name=""AirScreen"" dir=in action=allow program=""{app}\{#MyAppExeName}"" enable=yes profile=any"; Flags: runhidden; Tasks: firewall
 Filename: "{app}\{#MyAppExeName}"; Description: "Launch AirScreen"; Flags: nowait postinstall skipifsilent
+; A required update installs silently from inside AirScreen: start the new version again for the teacher.
+Filename: "{app}\{#MyAppExeName}"; Flags: nowait runasoriginaluser; Check: WizardSilent
 
 [UninstallRun]
 Filename: "taskkill"; Parameters: "/f /im {#MyAppExeName}"; Flags: runhidden; RunOnceId: "KillApp"

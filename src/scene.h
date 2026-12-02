@@ -11,7 +11,9 @@ struct Settings;
 // A teaching scene: a backdrop and a stack of layers on the 16:9 canvas. Positions and sizes are fractions of
 // the canvas (0..1) and text sizes fractions of its height, so a scene looks the same at 1080p, 1440p or 4K
 // and in the editor's small preview.
-enum class LayerType { Source = 0, Text = 1, Image = 2, Frame = 3 };
+enum class LayerType { Source = 0, Text = 1, Image = 2, Frame = 3, Shape = 4 };
+// A shape layer's outline. Filled with box_color (box_opacity strength, box_on), outlined in `color` at `thickness`.
+enum class ShapeKind { Rectangle = 0, RoundRect, Ellipse, Triangle, Arrow, Star, Heart, Check, Cross, Bubble, Count };
 enum class SourceKind { IPad = 0, Computer = 1 };
 // Behind a text layer (or filling a frame): nothing, an opaque plate, an outline only, a see-through tint,
 // frosted glass (whatever is behind it, blurred), or a two-colour gradient.
@@ -52,8 +54,11 @@ struct Layer {
     // Image
     std::wstring path;
 
-    // Frame
+    // Frame, Shape
     float thickness = 0.004f; // border, fraction of canvas height
+
+    // Shape
+    ShapeKind shape = ShapeKind::Rectangle;
 
     bool has_box() const { return box_on && box != BoxStyle::None; }
 };
@@ -83,12 +88,25 @@ struct Snippet {
     std::wstring text;
 };
 
+// The waiting room before class: a countdown to the start over a scene, with music if wanted. Kept per profile,
+// so each subject has its own text, scene and music.
+struct WaitRoom {
+    std::wstring title = L"เริ่มคาบในอีก";
+    int minutes = 5;
+    uint32_t scene = 0; // scene id behind the countdown; 0 = a built-in title card
+    uint32_t next = 0;  // scene id to go to when it ends; 0 = the scene on air when it started
+    bool music_on = false;
+    std::wstring music; // a sound file, or an http(s) link opened in the browser
+    int volume = 40;    // 0..100
+};
+
 // A teaching profile: its own scenes and saved texts (Chemistry, Mathematics, ...), one file each.
 struct Profile {
     std::wstring name;
     std::vector<Scene> scenes;
     uint32_t default_scene = 0; // scene id shown when the app starts
     std::vector<Snippet> snippets;
+    WaitRoom wait;
     uint32_t next_id = 1;
 
     uint32_t new_id() { return next_id++; }
@@ -105,6 +123,8 @@ bool delete_profile(const std::wstring &name);
 // Renames a profile file that can't be read to "<file>.unreadable", so it's kept but out of the way.
 bool set_aside_profile(const std::wstring &name);
 bool profile_exists(const std::wstring &name);
+// The scenes as they would be saved: equal strings mean equal scenes (the editor's undo compares with it).
+std::string scenes_text(const std::vector<Scene> &scenes);
 
 // The sample scenes (iPad teaching, presentation, dual screen, title, minimal, break), seeded with the text
 // from the old fixed scenes in `legacy` so an upgrade keeps what was typed there.

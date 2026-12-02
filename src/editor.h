@@ -25,8 +25,31 @@ public:
     void live_changed();
     void scenes_changed();
     HWND hwnd() const { return hwnd_; }
+    // Ctrl+Z / Ctrl+Y (Ctrl+Shift+Z) and Ctrl+V in the editor, before the dialog manager sees them. Text boxes
+    // keep their own undo and paste. True when the key was used.
+    bool translate(const MSG &msg);
 
 private:
+    // Undo: the whole scene list as it was, with what was being edited and selected.
+    struct Snapshot {
+        std::vector<Scene> scenes;
+        int cur = 0;
+        uint32_t sel = 0;
+    };
+    void reset_history();
+    // After an edit: if the scenes differ from the last snapshot, the old state goes on the undo stack. Edits
+    // with the same non-zero `key` close together (typing, dragging a slider) make one step.
+    void commit(int key);
+    void undo();
+    void redo();
+    void restore(const Snapshot &s);
+    void add_shape(ShapeKind kind);
+    void add_sticker(int index);
+    // Copies a picture file next to the settings (so the scene keeps working if the original moves) and adds it
+    // as a layer centred on `fx, fy` (canvas fractions). False if it isn't a picture.
+    bool import_picture(const std::wstring &file, float fx, float fy);
+    bool paste_picture();
+
     enum Mode { ModeScene = 0, ModeLive = 1, ModeIPad = 2, ModeComputer = 3 };
     enum Drag { DragNone, DragMove, DragResize };
     struct Row {
@@ -105,6 +128,15 @@ private:
     float start_fx_ = 0, start_fy_ = 0;
     Layer start_;
     std::vector<float> guide_x_, guide_y_; // snapping guides on show, canvas fractions
+
+    // Undo and redo.
+    std::vector<Snapshot> undo_, redo_;
+    Snapshot base_;          // the scenes as of the last step
+    std::string base_text_;  // scenes_text(base_.scenes)
+    std::wstring history_of_; // the profile the history belongs to
+    int edit_key_ = 0;       // set before an edit: what is being changed (0 = a step of its own)
+    int last_key_ = 0;
+    ULONGLONG last_time_ = 0;
 };
 
 } // namespace airscreen

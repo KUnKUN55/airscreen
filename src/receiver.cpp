@@ -171,7 +171,8 @@ bool Receiver::start(HWND hwnd, const Settings &settings, UiFn ui) {
         if (!connected_.load()) {
             return;
         }
-        SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED);
+        // Keeping the PC awake is the window's job (update_keep_awake in main.cpp): it covers every way of being
+        // on air, not just the iPad, and isn't tied to this decode thread's lifetime.
         if (ui_) {
             ui_(UiEvent::VideoReady, {});
         }
@@ -481,7 +482,6 @@ void Receiver::teardown_session() {
     audio_.stop();
     video_.flush();
     video_.clear();
-    SetThreadExecutionState(ES_CONTINUOUS);
     {
         std::lock_guard<std::mutex> lock(pin_mu_);
         pin_.clear();

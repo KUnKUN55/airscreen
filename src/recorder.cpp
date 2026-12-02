@@ -151,6 +151,62 @@ void finalize_clip(std::wstring part, std::wstring final_path) {
 
 } // namespace
 
+uint64_t Recorder::bytes_per_hour(int canvas_h) {
+    int64_t h = (std::max)(360, canvas_h);
+    int64_t w = h * 16 / 9;
+    int64_t bitrate = w * h * 60 / 8; // as open_video_encoder() sets it
+    bitrate = (std::max)((int64_t) 8000000, (std::min)(bitrate, (int64_t) 60000000));
+    bitrate += 192000; // audio
+    return (uint64_t) bitrate / 8 * 3600;
+}
+
+std::vector<std::wstring> Recorder::recover_unfinished(const std::wstring &dir) {
+    std::vector<std::wstring> saved;
+    if (dir.empty()) {
+        return saved;
+    }
+    // A remux that was cut short leaves "<name>.mp4.tmp": the .part next to it is still the real clip.
+    WIN32_FIND_DATAW fd;
+    HANDLE f = FindFirstFileW((dir + L"\\*.mp4.tmp").c_str(), &fd);
+    if (f != INVALID_HANDLE_VALUE) {
+        do {
+            DeleteFileW((dir + L"\\" + fd.cFileName).c_str());
+        } while (FindNextFileW(f, &fd));
+        FindClose(f);
+    }
+    std::vector<std::wstring> parts;
+    f = FindFirstFileW((dir + L"\\*.mp4.part").c_str(), &fd);
+    if (f == INVALID_HANDLE_VALUE) {
+        return saved;
+    }
+    do {
+        if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
+            parts.push_back(dir + L"\\" + fd.cFileName);
+        }
+    } while (FindNextFileW(f, &fd));
+    FindClose(f);
+    for (const auto &part : parts) {
+        std::wstring final_path = part.substr(0, part.size() - 5); // drop ".part"
+        if (GetFileAttributesW(final_path.c_str()) != INVALID_FILE_ATTRIBUTES) {
+            // Never overwrite a finished clip: the recovered one gets its own name.
+            std::wstring stem = final_path.substr(0, final_path.size() - 4);
+            for (int i = 1; i < 100; ++i) {
+                std::wstring alt = stem + L"_recovered" + (i > 1 ? L"_" + std::to_wstring(i) : L"") + L".mp4";
+                if (GetFileAttributesW(alt.c_str()) == INVALID_FILE_ATTRIBUTES) {
+                    final_path = alt;
+                    break;
+                }
+            }
+        }
+        rlog("recovering an unfinished clip: %s", utf8(part).c_str());
+        finalize_clip(part, final_path);
+        if (GetFileAttributesW(final_path.c_str()) != INVALID_FILE_ATTRIBUTES) {
+            saved.push_back(final_path);
+        }
+    }
+    return saved;
+}
+
 struct Recorder::Out {
     AVFormatContext *fmt = nullptr;
     AVCodecContext *venc = nullptr;

@@ -34,6 +34,14 @@ public:
     Recorder();
     ~Recorder();
 
+    // About how many bytes an hour of recording takes at a canvas this tall (the encoder's target bitrate plus
+    // audio), for warning before the disk runs out.
+    static uint64_t bytes_per_hour(int canvas_h);
+    // Clips a crash or power cut left behind as "<name>.mp4.part" in `dir`: each is turned into a plain MP4
+    // (or, if that fails, kept under the .mp4 name, which VLC still plays). Returns the files saved. Blocking:
+    // call it from a worker thread, and only when nothing is recording into `dir`.
+    static std::vector<std::wstring> recover_unfinished(const std::wstring &dir);
+
     // `path` is the first file; a change of canvas size continues in "<name>_2.mp4" and so on.
     bool start(const std::wstring &path);
     void stop();

@@ -93,6 +93,8 @@ const char *type_name(LayerType t) {
         return "image";
     case LayerType::Frame:
         return "frame";
+    case LayerType::Shape:
+        return "shape";
     default:
         return "text";
     }
@@ -108,7 +110,52 @@ LayerType type_from(const std::string &s) {
     if (s == "frame") {
         return LayerType::Frame;
     }
+    if (s == "shape") {
+        return LayerType::Shape;
+    }
     return LayerType::Text;
+}
+
+// The [Scene] and [Layer] sections of a profile file.
+void write_scenes(std::ostream &o, const std::vector<Scene> &scenes) {
+    for (auto &s : scenes) {
+        o << "[Scene]\n";
+        o << "Id=" << s.id << "\nName=" << esc(s.name) << "\n";
+        o << "Backdrop=" << (int) s.backdrop << "\nMood=" << s.mood << "\nBgColor=" << hex(s.bg_color) << "\n";
+        o << "BgImage=" << esc(s.bg_image) << "\n";
+        for (auto &l : s.layers) {
+            char rect[96];
+            snprintf(rect, sizeof(rect), "%.5f,%.5f,%.5f,%.5f", l.x, l.y, l.w, l.h);
+            o << "[Layer]\n";
+            o << "Id=" << l.id << "\nType=" << type_name(l.type) << "\nName=" << esc(l.name) << "\n";
+            o << "Visible=" << (l.visible ? 1 : 0) << "\nLocked=" << (l.locked ? 1 : 0) << "\n";
+            o << "Rect=" << rect << "\nOpacity=" << l.opacity << "\n";
+            switch (l.type) {
+            case LayerType::Source:
+                o << "Source=" << (l.source == SourceKind::Computer ? "computer" : "ipad") << "\n";
+                o << "Fill=" << (l.fill ? 1 : 0) << "\nRounded=" << (l.rounded ? 1 : 0) << "\n";
+                break;
+            case LayerType::Image:
+                o << "Path=" << esc(l.path) << "\n";
+                break;
+            case LayerType::Shape:
+                o << "Shape=" << (int) l.shape << "\n";
+                [[fallthrough]];
+            case LayerType::Text:
+                if (l.type == LayerType::Text) {
+                    o << "Text=" << esc(l.text) << "\nFont=" << l.font << "\nBold=" << (l.bold ? 1 : 0) << "\n";
+                    o << "Align=" << l.align << "\nPadding=" << l.padding << "\n";
+                }
+                [[fallthrough]];
+            case LayerType::Frame:
+                o << "Color=" << hex(l.color) << "\nBox=" << (int) l.box << "\nBoxOn=" << (l.box_on ? 1 : 0) << "\n";
+                o << "BoxColor=" << hex(l.box_color) << "\nBoxColor2=" << hex(l.box_color2) << "\n";
+                o << "BoxOpacity=" << l.box_opacity << "\nBlur=" << l.blur << "\nRadius=" << l.radius << "\n";
+                o << "Thickness=" << l.thickness << "\n";
+                break;
+            }
+        }
+    }
 }
 
 Layer *first_source(Scene &s) {
@@ -164,7 +211,7 @@ bool Scene::shows_box() const {
 
 bool Scene::shows_extras() const {
     for (auto &l : layers) {
-        if ((l.type == LayerType::Image || l.type == LayerType::Frame) && l.visible) {
+        if ((l.type == LayerType::Image || l.type == LayerType::Frame || l.type == LayerType::Shape) && l.visible) {
             return true;
         }
     }
@@ -226,6 +273,12 @@ std::vector<std::wstring> list_profiles() {
     return names;
 }
 
+std::string scenes_text(const std::vector<Scene> &scenes) {
+    std::ostringstream o;
+    write_scenes(o, scenes);
+    return o.str();
+}
+
 bool profile_exists(const std::wstring &name) {
     return GetFileAttributesW(file_for(name).c_str()) != INVALID_FILE_ATTRIBUTES;
 }
@@ -245,42 +298,14 @@ bool save_profile(const Profile &p, std::string *err) {
     o << "Profile=" << esc(p.name) << "\n";
     o << "DefaultScene=" << p.default_scene << "\n";
     o << "NextId=" << p.next_id << "\n";
+    const WaitRoom &w = p.wait;
+    o << "WaitTitle=" << esc(w.title) << "\nWaitMinutes=" << w.minutes << "\nWaitScene=" << w.scene << "\n";
+    o << "WaitNext=" << w.next << "\nWaitMusicOn=" << (w.music_on ? 1 : 0) << "\nWaitMusic=" << esc(w.music) << "\n";
+    o << "WaitVolume=" << w.volume << "\n";
     for (auto &sn : p.snippets) {
         o << "[Snippet]\nName=" << esc(sn.name) << "\nText=" << esc(sn.text) << "\n";
     }
-    for (auto &s : p.scenes) {
-        o << "[Scene]\n";
-        o << "Id=" << s.id << "\nName=" << esc(s.name) << "\n";
-        o << "Backdrop=" << (int) s.backdrop << "\nMood=" << s.mood << "\nBgColor=" << hex(s.bg_color) << "\n";
-        o << "BgImage=" << esc(s.bg_image) << "\n";
-        for (auto &l : s.layers) {
-            char rect[96];
-            snprintf(rect, sizeof(rect), "%.5f,%.5f,%.5f,%.5f", l.x, l.y, l.w, l.h);
-            o << "[Layer]\n";
-            o << "Id=" << l.id << "\nType=" << type_name(l.type) << "\nName=" << esc(l.name) << "\n";
-            o << "Visible=" << (l.visible ? 1 : 0) << "\nLocked=" << (l.locked ? 1 : 0) << "\n";
-            o << "Rect=" << rect << "\nOpacity=" << l.opacity << "\n";
-            switch (l.type) {
-            case LayerType::Source:
-                o << "Source=" << (l.source == SourceKind::Computer ? "computer" : "ipad") << "\n";
-                o << "Fill=" << (l.fill ? 1 : 0) << "\nRounded=" << (l.rounded ? 1 : 0) << "\n";
-                break;
-            case LayerType::Image:
-                o << "Path=" << esc(l.path) << "\n";
-                break;
-            case LayerType::Text:
-                o << "Text=" << esc(l.text) << "\nFont=" << l.font << "\nBold=" << (l.bold ? 1 : 0) << "\n";
-                o << "Align=" << l.align << "\nPadding=" << l.padding << "\n";
-                [[fallthrough]];
-            case LayerType::Frame:
-                o << "Color=" << hex(l.color) << "\nBox=" << (int) l.box << "\nBoxOn=" << (l.box_on ? 1 : 0) << "\n";
-                o << "BoxColor=" << hex(l.box_color) << "\nBoxColor2=" << hex(l.box_color2) << "\n";
-                o << "BoxOpacity=" << l.box_opacity << "\nBlur=" << l.blur << "\nRadius=" << l.radius << "\n";
-                o << "Thickness=" << l.thickness << "\n";
-                break;
-            }
-        }
-    }
+    write_scenes(o, p.scenes);
     std::wstring path = file_for(p.name);
     std::wstring tmp = path + L".tmp";
     {
@@ -408,6 +433,8 @@ bool load_profile(const std::wstring &name, Profile &out, std::string *err) {
                 l.radius = clampf(f, 0, 0.5f);
             } else if (k == "Thickness") {
                 l.thickness = clampf(f, 0, 0.1f);
+            } else if (k == "Shape") {
+                l.shape = (ShapeKind) std::clamp(i, 0, (int) ShapeKind::Count - 1);
             }
         } else if (scene) {
             Scene &s = *scene;
@@ -438,6 +465,20 @@ bool load_profile(const std::wstring &name, Profile &out, std::string *err) {
             p.default_scene = (uint32_t) strtoul(v.c_str(), nullptr, 10);
         } else if (k == "NextId") {
             p.next_id = (uint32_t) strtoul(v.c_str(), nullptr, 10);
+        } else if (k == "WaitTitle") {
+            p.wait.title = unesc(v);
+        } else if (k == "WaitMinutes") {
+            p.wait.minutes = std::clamp(i, 1, 240);
+        } else if (k == "WaitScene") {
+            p.wait.scene = (uint32_t) strtoul(v.c_str(), nullptr, 10);
+        } else if (k == "WaitNext") {
+            p.wait.next = (uint32_t) strtoul(v.c_str(), nullptr, 10);
+        } else if (k == "WaitMusicOn") {
+            p.wait.music_on = i != 0;
+        } else if (k == "WaitMusic") {
+            p.wait.music = unesc(v);
+        } else if (k == "WaitVolume") {
+            p.wait.volume = std::clamp(i, 0, 100);
         }
     }
     if (!magic || p.scenes.empty()) {
@@ -494,6 +535,15 @@ Layer make_layer(LayerType type, Profile &p) {
         l.x = 0.1f, l.y = 0.1f, l.w = 0.3f, l.h = 0.3f;
         l.box = BoxStyle::None;
         l.radius = 0.02f;
+        break;
+    case LayerType::Shape:
+        l.name = L"Shape";
+        l.x = 0.4f, l.y = 0.35f, l.w = 0.16f, l.h = 0.28f;
+        l.box = BoxStyle::Solid;
+        l.box_color = 0xff1d4ed8;
+        l.box_opacity = 1.0f;
+        l.color = 0xffffffff;
+        l.thickness = 0.004f;
         break;
     }
     return l;
@@ -776,7 +826,7 @@ void toggle_box(Scene &s) {
 void toggle_extras(Scene &s) {
     bool on = !s.shows_extras();
     for (auto &l : s.layers) {
-        if (l.type == LayerType::Image || l.type == LayerType::Frame) {
+        if (l.type == LayerType::Image || l.type == LayerType::Frame || l.type == LayerType::Shape) {
             l.visible = on;
         }
     }

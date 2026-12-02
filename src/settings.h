@@ -54,6 +54,20 @@ struct Settings {
     bool check_updates = true;     // ask GitHub now and then whether a newer AirScreen is out
     bool title_bar = false;        // the main window's Windows title bar; off so a shared window shows only the picture
     std::string update_seen;       // the newest version already announced, so each one is announced once
+
+    // Recording: where clips go and what they are called.
+    std::string rec_dir;           // UTF-8 folder; empty = Videos\AirScreen
+    bool rec_ask = true;           // ask for a name (and show the free space) before every recording
+    std::string rec_topic;         // the lesson topic typed last time, offered again
+
+    // Classroom tools
+    std::string countdown_label = "ทำแบบฝึกหัด"; // shown before the time left
+    int countdown_secs = 180;
+    int countdown_pos = 0;         // 0 top right, 1 top left, 2 bottom right, 3 bottom left, 4 bottom centre
+    bool countdown_sound = true;   // a chime when time is up
+    int zoom_pct = 200;            // magnifier: 150..400
+    int zoom_size = 1;             // lens: 0 small, 1 medium, 2 large
+    int spot_dim = 70;             // spotlight: how dark the rest of the screen goes, percent
 };
 
 std::wstring app_data_dir();

@@ -40,7 +40,7 @@ public:
     };
     // A picture a scene needs: what to draw, at what size, under which cache key.
     struct Need {
-        enum Kind { Text, Picture, Cover, Label } kind = Text;
+        enum Kind { Text, Picture, Cover, Label, Shape } kind = Text;
         uint64_t key = 0;
         Layer layer;       // Text, Label
         std::wstring path; // Picture, Cover

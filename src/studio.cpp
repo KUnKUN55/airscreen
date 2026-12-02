@@ -329,6 +329,144 @@ std::vector<uint32_t> raster_text(const Layer &l, int w, int h, int canvas_h) {
     return px;
 }
 
+// A shape (and the stickers built from shapes) drawn into a w*h picture: filled with the box colour (or its
+// gradient) and outlined in the layer colour. Shapes stretch with their box; Shift-drag keeps them in proportion.
+std::vector<uint32_t> raster_shape(const Layer &l, int w, int h, int canvas_h) {
+    std::vector<uint32_t> px((size_t) w * (size_t) h, 0);
+    if (w <= 0 || h <= 0) {
+        return px;
+    }
+    using namespace Gdiplus;
+    Bitmap bmp(w, h, w * 4, PixelFormat32bppPARGB, (BYTE *) px.data());
+    Graphics g(&bmp);
+    g.SetSmoothingMode(SmoothingModeAntiAlias);
+    g.SetPixelOffsetMode(PixelOffsetModeHalf);
+    g.Clear(Color(0, 0, 0, 0));
+
+    float stroke = (std::max)(0.f, l.thickness * (float) canvas_h);
+    bool outline = stroke > 0.25f && (l.color >> 24) != 0;
+    float inset = (outline ? stroke * 0.5f : 0.f) + 1.f;
+    float x0 = inset, y0 = inset, x1 = (float) w - inset, y1 = (float) h - inset;
+    if (x1 <= x0 + 1 || y1 <= y0 + 1) {
+        return px;
+    }
+    float W = x1 - x0, H = y1 - y0;
+    auto P = [&](float u, float v) { return PointF(x0 + u * W, y0 + v * H); };
+    GraphicsPath path(FillModeWinding);
+    auto polygon = [&](std::initializer_list<std::pair<float, float>> pts) {
+        std::vector<PointF> v;
+        for (auto &p : pts) {
+            v.push_back(P(p.first, p.second));
+        }
+        path.AddPolygon(v.data(), (INT) v.size());
+    };
+    switch (l.shape) {
+    case ShapeKind::Rectangle:
+        path.AddRectangle(RectF(x0, y0, W, H));
+        break;
+    case ShapeKind::RoundRect: {
+        float r = (std::min)({(std::max)(2.f, l.radius * (float) canvas_h), W / 2, H / 2});
+        float d = r * 2;
+        path.AddArc(x0, y0, d, d, 180, 90);
+        path.AddArc(x1 - d, y0, d, d, 270, 90);
+        path.AddArc(x1 - d, y1 - d, d, d, 0, 90);
+        path.AddArc(x0, y1 - d, d, d, 90, 90);
+        path.CloseFigure();
+        break;
+    }
+    case ShapeKind::Ellipse:
+        path.AddEllipse(RectF(x0, y0, W, H));
+        break;
+    case ShapeKind::Triangle:
+        polygon({{0.5f, 0.f}, {1.f, 1.f}, {0.f, 1.f}});
+        break;
+    case ShapeKind::Arrow:
+        polygon({{0.f, 0.3f}, {0.55f, 0.3f}, {0.55f, 0.f}, {1.f, 0.5f}, {0.55f, 1.f}, {0.55f, 0.7f}, {0.f, 0.7f}});
+        break;
+    case ShapeKind::Star: {
+        std::vector<PointF> v;
+        for (int i = 0; i < 10; ++i) {
+            float a = -1.5707963f + (float) i * 0.62831853f;
+            float r = (i % 2 == 0) ? 0.5f : 0.5f * 0.40f;
+            v.push_back(P(0.5f + r * std::cos(a), 0.53f + r * std::sin(a) * 1.05f));
+        }
+        path.AddPolygon(v.data(), (INT) v.size());
+        break;
+    }
+    case ShapeKind::Heart:
+        path.StartFigure();
+        path.AddBezier(P(0.5f, 0.96f), P(0.15f, 0.70f), P(0.f, 0.46f), P(0.f, 0.28f));
+        path.AddBezier(P(0.f, 0.28f), P(0.f, 0.10f), P(0.14f, 0.f), P(0.28f, 0.f));
+        path.AddBezier(P(0.28f, 0.f), P(0.40f, 0.f), P(0.48f, 0.08f), P(0.5f, 0.19f));
+        path.AddBezier(P(0.5f, 0.19f), P(0.52f, 0.08f), P(0.60f, 0.f), P(0.72f, 0.f));
+        path.AddBezier(P(0.72f, 0.f), P(0.86f, 0.f), P(1.f, 0.10f), P(1.f, 0.28f));
+        path.AddBezier(P(1.f, 0.28f), P(1.f, 0.46f), P(0.85f, 0.70f), P(0.5f, 0.96f));
+        path.CloseFigure();
+        break;
+    case ShapeKind::Check:
+        polygon({{0.02f, 0.56f}, {0.17f, 0.41f}, {0.38f, 0.62f}, {0.83f, 0.10f}, {0.98f, 0.25f}, {0.38f, 0.90f}});
+        break;
+    case ShapeKind::Cross: {
+        const float t = 0.16f;
+        polygon({{0.f, t},
+                 {t, 0.f},
+                 {0.5f, 0.5f - t},
+                 {1.f - t, 0.f},
+                 {1.f, t},
+                 {0.5f + t, 0.5f},
+                 {1.f, 1.f - t},
+                 {1.f - t, 1.f},
+                 {0.5f, 0.5f + t},
+                 {t, 1.f},
+                 {0.f, 1.f - t},
+                 {0.5f - t, 0.5f}});
+        break;
+    }
+    case ShapeKind::Bubble:
+    default: {
+        float yb = y0 + H * 0.78f;
+        float r = (std::min)({(float) canvas_h * 0.02f, W / 4, (yb - y0) / 3});
+        float d = r * 2;
+        path.AddArc(x0, y0, d, d, 180, 90);
+        path.AddArc(x1 - d, y0, d, d, 270, 90);
+        path.AddArc(x1 - d, yb - d, d, d, 0, 90);
+        path.AddLine(P(0.38f, 0.78f), P(0.14f, 1.f));
+        path.AddLine(P(0.14f, 1.f), P(0.22f, 0.78f));
+        path.AddArc(x0, yb - d, d, d, 90, 90);
+        path.CloseFigure();
+        break;
+    }
+    }
+
+    auto col = [](uint32_t c, float alpha) {
+        return Color((BYTE) std::lround(std::clamp(alpha, 0.f, 1.f) * (float) (c >> 24)), (BYTE) (c >> 16),
+                     (BYTE) (c >> 8), (BYTE) c);
+    };
+    if (l.box_on && l.box != BoxStyle::None && l.box != BoxStyle::Outline) {
+        float a = l.box == BoxStyle::Solid ? 1.f : l.box_opacity;
+        if (l.box == BoxStyle::Gradient) {
+            LinearGradientBrush br(PointF(0, y0), PointF(0, y1), col(l.box_color, 1.f), col(l.box_color2, 1.f));
+            g.FillPath(&br, &path);
+        } else {
+            SolidBrush br(col(l.box_color, a));
+            g.FillPath(&br, &path);
+        }
+    }
+    if (outline) {
+        Pen pen(col(l.color, 1.f), stroke);
+        pen.SetLineJoin(LineJoinRound);
+        g.DrawPath(&pen, &path);
+    }
+    return px;
+}
+
+uint64_t shape_key(const Layer &l, int pw, int ph, int canvas_h) {
+    Hasher k;
+    k << 'S' << (int) l.shape << l.color << l.thickness << l.radius << l.box_on << (int) l.box << l.box_color
+      << l.box_color2 << l.box_opacity << pw << ph << canvas_h;
+    return k.h;
+}
+
 uint64_t text_key(const Layer &l, int pw, int ph, int canvas_h) {
     Hasher k;
     k << 'T' << l.text << l.font << l.color << l.bold << l.align << l.padding << l.has_box() << pw << ph << canvas_h;
@@ -400,6 +538,8 @@ std::vector<uint32_t> Studio::make_raster(const Need &need) {
         return load_picture(need.path, need.w, need.h, false);
     case Need::Cover:
         return load_picture(need.path, need.w, need.h, true);
+    case Need::Shape:
+        return raster_shape(need.layer, need.w, need.h, need.canvas_h);
     default:
         return raster_text(need.layer, need.w, need.h, need.canvas_h);
     }
@@ -446,6 +586,11 @@ std::vector<Studio::Need> Studio::needs(const Scene &scene, bool preview) const 
             n.kind = Need::Picture;
             n.path = l.path;
             n.key = picture_key(l.path, pw, ph, false);
+            want(n);
+        } else if (l.type == LayerType::Shape) {
+            n.kind = Need::Shape;
+            n.layer = l;
+            n.key = shape_key(l, pw, ph, ch_);
             want(n);
         } else if (l.type == LayerType::Source && preview) {
             n.kind = Need::Label;
@@ -1031,6 +1176,14 @@ void Studio::draw_scene(const Scene &scene, const Sources &src, Target &t, doubl
         case LayerType::Frame:
             draw_box(l, t, lx, ly, lw, lh, false);
             break;
+        case LayerType::Shape: {
+            int pw, ph;
+            layer_pixels(l, cw_, ch_, pw, ph);
+            if (const Cached *c = cached(shape_key(l, pw, ph, ch_))) {
+                draw_texture(*c, lx, ly, lw, lh, l.opacity);
+            }
+            break;
+        }
         }
     }
     full();

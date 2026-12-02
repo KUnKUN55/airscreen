@@ -211,6 +211,31 @@ Settings load_settings() {
             s.title_bar = (val == "1" || val == "true");
         } else if (key == "UpdateSeen") {
             s.update_seen = val;
+        } else if (key == "RecordingsFolder") {
+            s.rec_dir = val;
+        } else if (key == "RecordAsk") {
+            s.rec_ask = (val == "1" || val == "true");
+        } else if (key == "RecordTopic") {
+            s.rec_topic = val;
+        } else if (key == "CountdownLabel") {
+            s.countdown_label = val;
+        } else if (key == "CountdownSeconds") {
+            int v = atoi(val.c_str());
+            s.countdown_secs = v < 5 || v > 24 * 3600 ? 180 : v;
+        } else if (key == "CountdownPosition") {
+            int v = atoi(val.c_str());
+            s.countdown_pos = v < 0 || v > 4 ? 0 : v;
+        } else if (key == "CountdownSound") {
+            s.countdown_sound = (val == "1" || val == "true");
+        } else if (key == "ZoomPercent") {
+            int v = atoi(val.c_str());
+            s.zoom_pct = v < 150 || v > 400 ? 200 : v;
+        } else if (key == "ZoomSize") {
+            int v = atoi(val.c_str());
+            s.zoom_size = v < 0 || v > 2 ? 1 : v;
+        } else if (key == "SpotlightDim") {
+            int v = atoi(val.c_str());
+            s.spot_dim = v < 20 || v > 95 ? 70 : v;
         }
     }
     return s;
@@ -264,6 +289,16 @@ void save_settings(const Settings &s) {
     out << "CheckUpdates=" << (s.check_updates ? 1 : 0) << "\n";
     out << "TitleBar=" << (s.title_bar ? 1 : 0) << "\n";
     out << "UpdateSeen=" << s.update_seen << "\n";
+    out << "RecordingsFolder=" << s.rec_dir << "\n";
+    out << "RecordAsk=" << (s.rec_ask ? 1 : 0) << "\n";
+    out << "RecordTopic=" << s.rec_topic << "\n";
+    out << "CountdownLabel=" << s.countdown_label << "\n";
+    out << "CountdownSeconds=" << s.countdown_secs << "\n";
+    out << "CountdownPosition=" << s.countdown_pos << "\n";
+    out << "CountdownSound=" << (s.countdown_sound ? 1 : 0) << "\n";
+    out << "ZoomPercent=" << s.zoom_pct << "\n";
+    out << "ZoomSize=" << s.zoom_size << "\n";
+    out << "SpotlightDim=" << s.spot_dim << "\n";
 }
 
 std::string find_mac_address() {

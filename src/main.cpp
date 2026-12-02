@@ -7,6 +7,8 @@
 #include "teach.h"
 #include "laser.h"
 #include "update.h"
+#include "classroom.h"
+#include "pointer_tools.h"
 #include "app/resource.h"
 #include "raop.h"
 
@@ -31,6 +33,7 @@
 #include <cstdlib>
 #include <exception>
 #include <memory>
+#include <thread>
 
 #pragma comment(lib, "comctl32.lib")
 #pragma comment(lib, "dwmapi.lib")
@@ -49,6 +52,10 @@ constexpr UINT IDM_TITLE_BAR = 40082;
 constexpr UINT IDM_MINIMIZE = 40083;
 constexpr UINT IDM_STUDIO_OPEN = 40084;
 constexpr UINT IDM_STUDIO_CLOSE = 40085;
+constexpr UINT IDM_REC_ASK = 40086;
+constexpr UINT IDM_REC_DIR = 40087;
+constexpr UINT WM_AIR_RECOVERED = WM_APP + 4; // lParam: a new std::vector<std::wstring>, clips saved after a crash
+constexpr UINT WM_AIR_DOWNLOAD = WM_APP + 5;  // update download progress, to the update dialog
 constexpr UINT kTrayId = 1;
 constexpr UINT kTimerDisconnect = 2;
 constexpr UINT kTimerDrift = 3;
@@ -60,6 +67,8 @@ constexpr UINT kAdvertiseMs = 5000;
 constexpr UINT kTimerUpdate = 8;
 constexpr UINT kUpdateFirstMs = 15000;           // after start, once the receiver is settled
 constexpr UINT kUpdateEveryMs = 12 * 3600 * 1000; // then twice a day, for a PC that is never restarted
+constexpr UINT kTimerClass = 9;  // the countdown on screen, while one runs
+constexpr UINT kTimerFade = 10;  // background music fading out
 constexpr UINT kPinMs = 90000; // a PIN nobody typed in this long is stale
 constexpr UINT kDisconnectMs = 400;
 constexpr UINT kSaveMs = 800; // edits are saved this long after the last one
@@ -112,6 +121,31 @@ struct App : airscreen::TeachHost {
     std::wstring hotkey_problems_;
     int registered_hotkeys = 0;
     bool save_pending = false;
+
+    // Classroom tools.
+    airscreen::Magnifier magnifier;
+    airscreen::Spotlight spotlight;
+    airscreen::BackgroundMusic music;
+    struct Countdown {
+        bool on = false;
+        bool waiting = false;    // the waiting room's countdown to the start of class
+        ULONGLONG end = 0;       // GetTickCount64() when it reaches zero
+        ULONGLONG done_until = 0; // "time's up" shows until then; 0 = still counting
+        std::wstring label;
+        int pos = 0;
+        bool sound = true;
+        std::wstring shown; // the text on air now, so it's only redrawn when it changes
+    } timer;
+    bool wait_builtin = false; // the waiting room shows its own title card, not a profile scene
+    int wait_return = 0;       // the scene to go back to when the waiting room ends
+    bool wait_switching = false;
+    uint64_t rec_ticks = 0;    // recording timer ticks, for the disk check every few seconds
+    bool disk_warned = false;
+
+    // Required updates.
+    std::string required_version; // a newer release this one must update to
+    bool update_pending = false;  // found while on air: shown once nothing is
+    bool update_dialog_open = false;
 
     void post_ui(airscreen::UiEvent ev, const std::string &msg) {
         auto *s = new std::string(msg);
@@ -172,6 +206,8 @@ struct App : airscreen::TeachHost {
     std::wstring hotkey_problems() override { return hotkey_problems_; }
     HWND main_window() override { return hwnd; }
     HMENU app_menu() override;
+    void set_zoom_hold(bool armed) override;
+    void add_countdown_time(int seconds) override;
 };
 
 App *g_app = nullptr;
@@ -208,7 +244,22 @@ void apply_topmost(HWND hwnd, bool on) {
                  SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
 }
 
+// Keeps the PC and its display awake while anything is on air or recording: the iPad, the computer screen, the
+// studio on its own, or a clip of any of them. Owned here, on the UI thread that lives as long as the app, so it
+// never lapses with a worker thread; a teacher talking for an hour without touching the mouse is the normal case.
+void update_keep_awake(App *app) {
+    static int state = -1;
+    bool need = app->live() || app->recording || app->receiver.video().computer_running() || app->timer.on;
+    if ((int) need == state) {
+        return;
+    }
+    state = need;
+    SetThreadExecutionState(need ? (ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED) : ES_CONTINUOUS);
+    airscreen::append_log(need ? "keeping the PC awake (on air or recording)" : "PC may sleep again");
+}
+
 void update_title(App *app) {
+    update_keep_awake(app);
     std::wstring t;
     if (app->recording) {
         auto &rec = app->receiver.recorder();
@@ -231,19 +282,8 @@ void update_title(App *app) {
     SetWindowTextW(app->hwnd, t.c_str());
 }
 
-std::wstring recordings_dir() {
-    std::wstring dir;
-    PWSTR videos = nullptr;
-    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_Videos, KF_FLAG_CREATE, nullptr, &videos))) {
-        dir = videos;
-    }
-    CoTaskMemFree(videos);
-    if (dir.empty()) {
-        dir = airscreen::app_data_dir();
-    }
-    dir += L"\\AirScreen";
-    CreateDirectoryW(dir.c_str(), nullptr);
-    return dir;
+std::wstring recordings_dir(App *app) {
+    return airscreen::recordings_folder(app->settings_);
 }
 
 void tray_balloon(App *app, const std::wstring &title, const std::wstring &text) {
@@ -282,6 +322,27 @@ void toggle_recording(App *app) {
         finish_recording(app, rec.last_error());
         return;
     }
+    // The clip's name and folder first (with the free space), so nothing needs renaming afterwards.
+    std::wstring path;
+    const int canvas_h = app->settings_.canvas_h;
+    if (app->settings_.rec_ask) {
+        if (!airscreen::ask_recording(app->dialog_owner(), app->settings_, app->profile_.name, canvas_h, path)) {
+            return;
+        }
+        airscreen::save_settings(app->settings_);
+    } else {
+        std::wstring dir = recordings_dir(app);
+        path = airscreen::unique_clip_path(
+            dir, airscreen::safe_file_name(airscreen::clip_name(app->profile_.name, app->utf16(app->settings_.rec_topic))));
+        uint64_t free = airscreen::free_bytes(dir), per_hour = airscreen::Recorder::bytes_per_hour(canvas_h);
+        if (free && free < per_hour) {
+            std::wstring q = L"Only " + airscreen::format_bytes(free) + L" is free where clips are saved: enough for " +
+                             airscreen::format_duration(free, per_hour) + L" of recording.\n\nRecord anyway?";
+            if (MessageBoxW(app->dialog_owner(), q.c_str(), L"AirScreen", MB_YESNO | MB_ICONWARNING) != IDYES) {
+                return;
+            }
+        }
+    }
     if (!app->live() && !app->receiver.video().computer_running()) {
         // Nothing on air: record this PC on its own. Choose a display or window (the last one is offered first),
         // put it on air, and the clip starts with its first picture.
@@ -290,14 +351,11 @@ void toggle_recording(App *app) {
             return; // the choice was cancelled
         }
     }
-    SYSTEMTIME st;
-    GetLocalTime(&st);
-    wchar_t name[64];
-    swprintf_s(name, L"\\AirScreen_%04d-%02d-%02d_%02d-%02d-%02d.mp4", st.wYear, st.wMonth, st.wDay, st.wHour,
-               st.wMinute, st.wSecond);
-    rec.start(recordings_dir() + name);
+    rec.start(path);
     app->receiver.video().request_render(); // first frame now, even if the screen is still
     app->recording = true;
+    app->rec_ticks = 0;
+    app->disk_warned = false;
     SetTimer(app->hwnd, kTimerRec, 500, nullptr);
     update_title(app);
     if (!rec.mic_error().empty()) {
@@ -562,9 +620,174 @@ double toggle_fade(App *app) {
     return app->settings_.transition == 0 ? 0.2 : 0.0;
 }
 
+// The countdown's text on air now, or false when none runs.
+bool countdown_overlay(App *app, airscreen::Layer &out) {
+    auto &t = app->timer;
+    if (!t.on) {
+        return false;
+    }
+    ULONGLONG now = GetTickCount64();
+    std::wstring text;
+    bool urgent = false;
+    if (t.done_until) {
+        text = t.waiting ? L"เริ่มเรียนกันเลย!" : L"หมดเวลา!";
+        urgent = !t.waiting;
+    } else {
+        int left = (int) ((t.end > now ? t.end - now : 0) + 999) / 1000;
+        text = airscreen::clock_text(left);
+        urgent = !t.waiting && left <= 10;
+        if (t.waiting) {
+            text = (t.label.empty() ? std::wstring() : t.label + L"\n") + text;
+        } else if (!t.label.empty()) {
+            text = t.label + L"  " + text;
+        }
+    }
+    // The waiting room's own title card has nothing behind the text; anywhere else it sits on a plate.
+    out = airscreen::countdown_layer(text, t.pos, t.waiting, !(t.waiting && app->wait_builtin), urgent);
+    return true;
+}
+
+// What goes on air: the scene (or the waiting room's title card) with the countdown over it.
+airscreen::Scene on_air_scene(App *app) {
+    airscreen::Scene s = app->wait_builtin ? airscreen::waiting_scene() : app->live_scene_;
+    airscreen::Layer cd;
+    if (countdown_overlay(app, cd)) {
+        s.layers.push_back(cd);
+        app->timer.shown = cd.text;
+    }
+    return s;
+}
+
 void push_live(App *app, double fade) {
-    app->receiver.video().set_scene(app->live_scene_, fade);
+    app->receiver.video().set_scene(on_air_scene(app), fade);
     app->panel.refresh();
+}
+
+void open_studio(App *app);
+void update_title(App *app);
+void schedule_save(App *app);
+
+void start_countdown(App *app, int seconds, const std::wstring &label, int pos, bool sound, bool waiting) {
+    auto &t = app->timer;
+    t.on = true;
+    t.waiting = waiting;
+    t.end = GetTickCount64() + (ULONGLONG) seconds * 1000;
+    t.done_until = 0;
+    t.label = label;
+    t.pos = pos;
+    t.sound = sound;
+    if (!app->live()) {
+        open_studio(app); // a countdown has to be on air to be seen
+    }
+    SetTimer(app->hwnd, kTimerClass, 200, nullptr);
+    push_live(app, toggle_fade(app));
+    update_title(app);
+    airscreen::append_log(waiting ? "waiting room started" : "countdown started");
+}
+
+void stop_countdown(App *app) {
+    if (!app->timer.on) {
+        return;
+    }
+    app->timer = App::Countdown{};
+    KillTimer(app->hwnd, kTimerClass);
+    push_live(app, toggle_fade(app));
+    update_title(app);
+}
+
+// The waiting room ends: early ("Start class"), when its time is up, or because another scene was chosen.
+// `navigate` goes on to the scene the teacher picked for after it.
+void end_waiting(App *app, bool navigate) {
+    if (!app->timer.waiting) {
+        return;
+    }
+    app->music.fade_out();
+    SetTimer(app->hwnd, kTimerFade, 100, nullptr);
+    app->wait_builtin = false;
+    stop_countdown(app);
+    if (navigate) {
+        int next = app->profile_.index_of(app->profile_.wait.next);
+        if (next < 0) {
+            next = app->wait_return;
+        }
+        app->wait_switching = true;
+        app->go_live((std::min)(next, (int) app->profile_.scenes.size() - 1));
+        app->wait_switching = false;
+    }
+    airscreen::append_log("waiting room ended");
+}
+
+void start_waiting(App *app) {
+    if (!airscreen::ask_waiting_room(app->dialog_owner(), app->profile_)) {
+        return;
+    }
+    schedule_save(app); // the waiting room's choices are kept with the profile
+    auto &w = app->profile_.wait;
+    app->wait_return = app->live_;
+    int scene = app->profile_.index_of(w.scene);
+    app->wait_builtin = scene < 0;
+    if (scene >= 0) {
+        app->wait_switching = true;
+        app->go_live(scene);
+        app->wait_switching = false;
+    }
+    if (w.music_on && !w.music.empty()) {
+        std::wstring err;
+        if (!app->music.play(app->hwnd, w.music, w.volume, &err) && !err.empty()) {
+            tray_balloon(app, L"Background music", err);
+        }
+    }
+    start_countdown(app, w.minutes * 60, w.title, 0, true, true);
+}
+
+// Every 200 ms while a countdown runs: redraw it when the seconds change, ring when it's over.
+void countdown_tick(App *app) {
+    auto &t = app->timer;
+    if (!t.on) {
+        KillTimer(app->hwnd, kTimerClass);
+        return;
+    }
+    ULONGLONG now = GetTickCount64();
+    if (!t.done_until && now >= t.end) {
+        t.done_until = now + (t.waiting ? 3000 : 6000);
+        if (t.sound) {
+            airscreen::play_chime();
+        }
+        if (t.waiting) {
+            app->music.fade_out();
+            SetTimer(app->hwnd, kTimerFade, 100, nullptr);
+        }
+    } else if (t.done_until && now >= t.done_until) {
+        if (t.waiting) {
+            end_waiting(app, true);
+        } else {
+            stop_countdown(app);
+        }
+        return;
+    }
+    airscreen::Layer cd;
+    if (countdown_overlay(app, cd) && cd.text != t.shown) {
+        push_live(app, 0);
+    }
+}
+
+void App::set_zoom_hold(bool armed) {
+    magnifier.set_style(settings_.zoom_pct, settings_.zoom_size);
+    magnifier.set_armed(inst, armed);
+    panel.refresh();
+}
+
+void App::add_countdown_time(int seconds) {
+    if (!timer.on) {
+        return;
+    }
+    ULONGLONG now = GetTickCount64();
+    if (timer.done_until) {
+        timer.done_until = 0; // over already: count again from now
+        timer.end = now;
+    }
+    timer.end += (ULONGLONG) seconds * 1000;
+    push_live(this, 0);
 }
 
 void schedule_save(App *app) {
@@ -595,6 +818,9 @@ void App::go_live(int index) {
     }
     if (index < 0 || index >= (int) profile_.scenes.size()) {
         return;
+    }
+    if (timer.waiting && !wait_switching) {
+        end_waiting(this, false); // choosing a scene during the waiting room starts class there
     }
     live_ = index;
     live_scene_ = profile_.scenes[(size_t) index];
@@ -706,6 +932,45 @@ void App::run(airscreen::Action a) {
             InvalidateRect(hwnd, nullptr, FALSE); // the Laser button on the home screen
         }
         return;
+    case Action::Zoom:
+        magnifier.set_style(settings_.zoom_pct, settings_.zoom_size);
+        magnifier.set_on(inst, !magnifier.on());
+        airscreen::append_log(magnifier.on() ? "magnifier on" : "magnifier off");
+        panel.refresh();
+        return;
+    case Action::Spotlight:
+        if (spotlight.on()) {
+            spotlight.off();
+        } else {
+            spotlight.set_dim(settings_.spot_dim);
+            spotlight.choose(inst);
+        }
+        panel.refresh();
+        return;
+    case Action::Countdown:
+        if (timer.waiting) {
+            MessageBoxW(dialog_owner(), L"The waiting room's countdown is running. Press Start class to end it first.",
+                        L"AirScreen", MB_OK | MB_ICONINFORMATION);
+        } else if (timer.on) {
+            stop_countdown(this);
+        } else if (airscreen::ask_countdown(dialog_owner(), settings_)) {
+            airscreen::save_settings(settings_);
+            start_countdown(this, settings_.countdown_secs, utf16(settings_.countdown_label), settings_.countdown_pos,
+                            settings_.countdown_sound, false);
+        }
+        panel.refresh();
+        return;
+    case Action::WaitingRoom:
+        if (timer.waiting) {
+            end_waiting(this, true);
+        } else {
+            if (timer.on) {
+                stop_countdown(this);
+            }
+            start_waiting(this);
+        }
+        panel.refresh();
+        return;
     default:
         if (a >= Action::Scene1 && a <= Action::Scene9) {
             go_live((int) a - (int) Action::Scene1);
@@ -754,6 +1019,16 @@ airscreen::TeachStatus App::status() {
     st.mic = receiver.recorder().mic_running();
     st.laser = laser.on();
     st.frozen = v.frozen();
+    st.zoom = magnifier.on();
+    st.zoom_hold = magnifier.armed();
+    st.spotlight = spotlight.on();
+    st.countdown = timer.on;
+    st.waiting = timer.waiting;
+    if (timer.on) {
+        ULONGLONG now = GetTickCount64();
+        st.countdown_text = timer.done_until ? L"0:00"
+                                             : airscreen::clock_text((int) ((timer.end > now ? timer.end - now : 0) + 999) / 1000);
+    }
     st.message = message;
     return st;
 }
@@ -841,12 +1116,16 @@ void register_hotkeys(App *app) {
     app->registered_hotkeys = 0;
     app->hotkey_problems_.clear();
     app->hotkeys = airscreen::load_hotkeys(app->settings_.hotkey_map);
-    if (!app->settings_.hotkeys) {
-        return;
-    }
     for (size_t i = 0; i < app->hotkeys.size(); ++i) {
         const auto &k = app->hotkeys[i];
         if (!k.vk) {
+            continue;
+        }
+        // The pointer tools are used while another app (slides, a PDF, a browser) is in front, so their
+        // shortcuts always work everywhere; the rest only when the teacher asked for that.
+        bool pointer = k.action == airscreen::Action::Laser || k.action == airscreen::Action::Zoom ||
+                       k.action == airscreen::Action::Spotlight;
+        if (!app->settings_.hotkeys && !pointer) {
             continue;
         }
         if (!RegisterHotKey(app->hwnd, (int) i + 1, k.mods | MOD_NOREPEAT, k.vk)) {
@@ -860,6 +1139,8 @@ void register_hotkeys(App *app) {
 void App::prefs_changed() {
     register_hotkeys(this);
     laser.set_style(settings_.laser_color, settings_.laser_size);
+    magnifier.set_style(settings_.zoom_pct, settings_.zoom_size);
+    spotlight.set_dim(settings_.spot_dim);
     panel.apply_prefs();
     if (editor.is_open()) {
         airscreen::hide_from_capture(editor.hwnd(), settings_.hide_controls);
@@ -930,6 +1211,9 @@ void append_app_items(App *app, HMENU m) {
     AppendMenuW(m, MF_POPUP, (UINT_PTR) build_mic_menu(app),
                 app->settings_.mic_enabled ? L"Microphone in clips (on)\tCtrl+M" : L"Microphone in clips (off)\tCtrl+M");
     AppendMenuW(m, MF_STRING, IDM_REC_FOLDER, L"Open recordings folder");
+    AppendMenuW(m, MF_STRING, IDM_REC_DIR, L"Save recordings in…");
+    AppendMenuW(m, MF_STRING | (app->settings_.rec_ask ? MF_CHECKED : 0), IDM_REC_ASK,
+                L"Ask for a name before recording");
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(m, MF_STRING | (app->settings_.high_quality ? MF_CHECKED : 0), IDM_QUALITY,
                 L"High quality (4K, HEVC)");
@@ -947,10 +1231,9 @@ void append_app_items(App *app, HMENU m) {
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(m, MF_STRING, IDM_TRAY_FIREWALL, L"Allow through firewall");
     AppendMenuW(m, MF_STRING, IDM_TRAY_LOG, L"Open log file");
-    AppendMenuW(m, MF_STRING | (app->settings_.check_updates ? MF_CHECKED : 0), IDM_UPDATE_AUTO,
-                L"Check for updates");
+    AppendMenuW(m, MF_STRING, IDM_UPDATE_AUTO, L"Check for updates now");
     if (!app->update_version.empty()) {
-        std::wstring get = L"Download AirScreen " + app->update_version + L"…";
+        std::wstring get = L"Install AirScreen " + app->update_version + L" (required)…";
         AppendMenuW(m, MF_STRING, IDM_UPDATE_GET, get.c_str());
     }
 }
@@ -961,10 +1244,119 @@ void open_update_page(App *app) {
     ShellExecuteW(nullptr, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
 }
 
+// Updates are required, so the check always runs (twice a day, and soon after start).
 void check_updates_now(App *app) {
-    if (app->settings_.check_updates) {
-        airscreen::check_for_update_async(app->hwnd, WM_AIR_UPDATE, AIRSCREEN_VERSION);
+    airscreen::check_for_update_async(app->hwnd, WM_AIR_UPDATE, AIRSCREEN_VERSION);
+}
+
+struct UpdateDlg {
+    App *app;
+    std::string version;
+    bool busy = false;
+};
+
+INT_PTR CALLBACK update_dlg(HWND h, UINT msg, WPARAM w, LPARAM l) {
+    auto *st = (UpdateDlg *) GetWindowLongPtrW(h, GWLP_USERDATA);
+    switch (msg) {
+    case WM_INITDIALOG: {
+        st = (UpdateDlg *) l;
+        SetWindowLongPtrW(h, GWLP_USERDATA, (LONG_PTR) st);
+        std::wstring v = st->app->utf16(st->version);
+        std::wstring text = L"AirScreen " + v + L" is out, and everyone needs to move to it to keep using AirScreen.\n\n"
+                            L"It downloads from AirScreen's GitHub page, is checked against its published checksum, and "
+                            L"installs in about a minute; AirScreen then starts again by itself. Your settings, scenes "
+                            L"and recordings are kept.";
+        SetDlgItemTextW(h, IDC_UP_TEXT, text.c_str());
+        SendDlgItemMessageW(h, IDC_UP_PROGRESS, PBM_SETRANGE, 0, MAKELPARAM(0, 100));
+        SetForegroundWindow(h);
+        return TRUE;
     }
+    case WM_AIR_DOWNLOAD:
+        if (w <= 100) {
+            SendDlgItemMessageW(h, IDC_UP_PROGRESS, PBM_SETPOS, w, 0);
+            wchar_t t[32];
+            swprintf_s(t, L"%u%%", (unsigned) w);
+            SetDlgItemTextW(h, IDOK, t);
+            return TRUE;
+        }
+        {
+            std::unique_ptr<std::wstring> s((std::wstring *) l);
+            st->busy = false;
+            EnableWindow(GetDlgItem(h, IDOK), TRUE);
+            if (w == airscreen::kUpdateReady && s) {
+                SetDlgItemTextW(h, IDC_UP_TEXT, L"Downloaded and verified. Starting the installer: if Windows asks, "
+                                                L"choose Yes to let it install.");
+                if (airscreen::run_installer(*s)) {
+                    airscreen::append_log("update installer started; closing for it");
+                    EndDialog(h, IDOK);
+                } else {
+                    SetDlgItemTextW(h, IDC_UP_TEXT,
+                                    L"Windows didn't let the installer start. Press Update now to try again (choose Yes "
+                                    L"when Windows asks), or get it from the download page.");
+                    SetDlgItemTextW(h, IDOK, L"Update now");
+                }
+            } else {
+                std::wstring why = s ? *s : std::wstring(L"unknown error");
+                SetDlgItemTextW(h, IDC_UP_TEXT,
+                                (L"The update couldn't be downloaded: " + why +
+                                 L".\n\nCheck the internet connection and try again, or get it from the download page.")
+                                    .c_str());
+                SetDlgItemTextW(h, IDOK, L"Try again");
+                SendDlgItemMessageW(h, IDC_UP_PROGRESS, PBM_SETPOS, 0, 0);
+            }
+        }
+        return TRUE;
+    case WM_COMMAND:
+        switch (LOWORD(w)) {
+        case IDOK:
+            if (!st->busy) {
+                st->busy = true;
+                EnableWindow(GetDlgItem(h, IDOK), FALSE);
+                SetDlgItemTextW(h, IDOK, L"Downloading…");
+                SetDlgItemTextW(h, IDC_UP_TEXT, (L"Downloading AirScreen " + st->app->utf16(st->version) +
+                                                 L" from GitHub…").c_str());
+                airscreen::download_update_async(h, WM_AIR_DOWNLOAD, st->version);
+            }
+            return TRUE;
+        case IDC_UP_PAGE: {
+            std::wstring url = st->app->update_url.empty() ? std::wstring(airscreen::kReleasesUrl) : st->app->update_url;
+            ShellExecuteW(nullptr, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+            return TRUE;
+        }
+        case IDCANCEL:
+            EndDialog(h, IDCANCEL);
+            return TRUE;
+        }
+        break;
+    }
+    return FALSE;
+}
+
+// A required update was found. Never in the middle of a lesson: while anything is on air or recording it waits,
+// and comes up as soon as nothing is. Then it's install now, or quit.
+void require_update(App *app) {
+    if (app->required_version.empty() || app->update_dialog_open) {
+        return;
+    }
+    if (app->live() || app->recording || app->timer.on) {
+        if (!app->update_pending) {
+            app->update_pending = true;
+            tray_balloon(app, L"AirScreen " + app->update_version + L" is required",
+                         L"It will install when you're done: nothing is interrupted while you're on air or recording.");
+        }
+        return;
+    }
+    app->update_pending = false;
+    app->update_dialog_open = true;
+    if (!IsWindowVisible(app->hwnd) || IsIconic(app->hwnd)) {
+        ShowWindow(app->hwnd, SW_RESTORE);
+    }
+    UpdateDlg st{app, app->required_version};
+    INT_PTR r = DialogBoxParamW(app->inst, MAKEINTRESOURCEW(IDD_UPDATE), app->hwnd, update_dlg, (LPARAM) &st);
+    app->update_dialog_open = false;
+    // Installing (the installer closes AirScreen and starts the new one) or declined: either way this version stops.
+    airscreen::append_log(r == IDOK ? "closing for the update" : "update declined: closing (this version is no longer supported)");
+    DestroyWindow(app->hwnd);
 }
 
 HMENU App::app_menu() {
@@ -1129,10 +1521,19 @@ void handle_tray_cmd(App *app, UINT id) {
         apply_mic(app);
         break;
     case IDM_REC_FOLDER: {
-        auto dir = recordings_dir();
+        auto dir = recordings_dir(app);
         ShellExecuteW(nullptr, L"open", dir.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
         break;
     }
+    case IDM_REC_ASK:
+        app->settings_.rec_ask = !app->settings_.rec_ask;
+        airscreen::save_settings(app->settings_);
+        break;
+    case IDM_REC_DIR:
+        if (airscreen::choose_recordings_folder(app->dialog_owner(), app->settings_)) {
+            airscreen::save_settings(app->settings_);
+        }
+        break;
     case IDM_QUALITY:
         app->settings_.high_quality = !app->settings_.high_quality;
         airscreen::save_settings(app->settings_);
@@ -1170,17 +1571,11 @@ void handle_tray_cmd(App *app, UINT id) {
         ShowWindow(app->hwnd, SW_MINIMIZE);
         break;
     case IDM_UPDATE_GET:
-        open_update_page(app);
-        break;
+        require_update(app);
+        return; // may have closed the window
     case IDM_UPDATE_AUTO:
-        app->settings_.check_updates = !app->settings_.check_updates;
-        airscreen::save_settings(app->settings_);
-        if (app->settings_.check_updates) {
-            check_updates_now(app);
-        } else {
-            app->update_version.clear(); // stop offering it, as asked
-            InvalidateRect(app->hwnd, nullptr, FALSE);
-        }
+        check_updates_now(app);
+        tray_balloon(app, L"Checking for updates", L"AirScreen " AIRSCREEN_VERSION L" is asking GitHub for the newest release.");
         break;
     case IDM_TRAY_LOG: {
         auto p = app->utf16(airscreen::log_path());
@@ -1237,8 +1632,8 @@ void apply_hit(App *app, airscreen::UiHit hit) {
         app->run(airscreen::Action::Laser);
         break;
     case airscreen::UiHit::Update:
-        open_update_page(app);
-        break;
+        require_update(app);
+        return;
     case airscreen::UiHit::Studio:
         open_studio(app);
         break;
@@ -1448,6 +1843,39 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
                 finish_recording(app, app->receiver.recorder().last_error());
             } else {
                 update_title(app);
+                // Every ten seconds: is there still room on the disk? Warn with a quarter of an hour left; with
+                // about a minute left, stop and save the clip while it can still be finished properly.
+                if (app->recording && ++app->rec_ticks % 20 == 0) {
+                    std::wstring path = app->receiver.recorder().path();
+                    std::wstring dir = path.substr(0, path.find_last_of(L'\\'));
+                    uint64_t free = airscreen::free_bytes(dir);
+                    uint64_t per_hour = airscreen::Recorder::bytes_per_hour(app->settings_.canvas_h);
+                    if (free && free < (std::max)(per_hour / 60, (uint64_t) 300 * 1000 * 1000)) {
+                        airscreen::append_log("recording stopped: the disk is nearly full");
+                        app->receiver.recorder().stop();
+                        finish_recording(app, app->receiver.recorder().last_error());
+                        app->message = L"Recording stopped and saved: the disk was nearly full.";
+                        MessageBoxW(app->dialog_owner(),
+                                    L"The disk is nearly full, so the recording was stopped and saved before it ran "
+                                    L"out of room.\n\nFree some space or choose another folder (Settings → Save "
+                                    L"recordings in…) to record again.",
+                                    L"AirScreen", MB_OK | MB_ICONWARNING);
+                    } else if (free && free < per_hour / 4 && !app->disk_warned) {
+                        app->disk_warned = true;
+                        app->message = L"Disk almost full: about " + airscreen::format_duration(free, per_hour) +
+                                       L" of recording left.";
+                        tray_balloon(app, L"The disk is almost full",
+                                     L"About " + airscreen::format_duration(free, per_hour) +
+                                         L" of recording left. AirScreen saves the clip before it runs out.");
+                        app->panel.refresh();
+                    }
+                }
+            }
+        } else if (wparam == kTimerClass) {
+            countdown_tick(app);
+        } else if (wparam == kTimerFade) {
+            if (app->music.fade_step()) {
+                KillTimer(hwnd, kTimerFade);
             }
         } else if (wparam == kTimerSave) {
             save_now(app);
@@ -1455,8 +1883,13 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
             check_updates_now(app);
             SetTimer(hwnd, kTimerUpdate, kUpdateEveryMs, nullptr);
         } else if (wparam == kTimerAdvertise) {
+            update_keep_awake(app); // catches every way on-air state can change, every few seconds
             app->receiver.keep_advertising();
             SetTimer(hwnd, kTimerAdvertise, kAdvertiseMs, nullptr);
+            if (app->update_pending) {
+                require_update(app); // a required update found mid-lesson, now that the lesson may be over
+                return 0;
+            }
         }
         return 0;
     case WM_LBUTTONDBLCLK:
@@ -1589,23 +2022,38 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
     }
     case WM_AIR_UPDATE: {
         std::unique_ptr<std::wstring> payload((std::wstring *) lparam);
-        if (!app || !payload || !app->settings_.check_updates) {
+        if (!app || !payload) {
             return 0;
         }
         size_t nl = payload->find(L'\n');
         std::wstring version = payload->substr(0, nl);
         app->update_url = nl == std::wstring::npos ? std::wstring() : payload->substr(nl + 1);
         app->update_version = version;
+        app->settings_.update_seen = app->utf8(version);
+        airscreen::save_settings(app->settings_);
         InvalidateRect(hwnd, nullptr, FALSE);
-        // Each new version is announced once with a notification; after that it waits quietly on the home screen
-        // and in the menu.
-        std::string seen = app->utf8(version);
-        if (app->settings_.update_seen != seen) {
-            app->settings_.update_seen = seen;
-            airscreen::save_settings(app->settings_);
-            tray_balloon(app, L"AirScreen " + version + L" is available",
-                         L"Click to open the download page. Your settings and scenes are kept when you install it.");
-            app->balloon_update = true;
+        if (std::string(AIRSCREEN_VERSION).rfind("0.0.0", 0) == 0) {
+            return 0; // an untagged test build: told about it, never made to update
+        }
+        // Every newer release is required: installed now, or as soon as the lesson on air is over.
+        app->required_version = app->utf8(version);
+        require_update(app);
+        return 0;
+    }
+    case MM_MCINOTIFY:
+        if (app) {
+            app->music.on_notify(wparam); // the background music reached its end: loop
+        }
+        return 0;
+    case WM_AIR_RECOVERED: {
+        std::unique_ptr<std::vector<std::wstring>> saved((std::vector<std::wstring> *) lparam);
+        if (app && saved && !saved->empty()) {
+            std::wstring first = saved->front().substr(saved->front().find_last_of(L'\\') + 1);
+            std::wstring text = saved->size() == 1
+                                    ? first
+                                    : first + L" and " + std::to_wstring(saved->size() - 1) + L" more";
+            tray_balloon(app, L"Recovered a clip that was cut short", text + L" is in your recordings folder.");
+            airscreen::append_log("recovered unfinished clips after an earlier crash");
         }
         return 0;
     }
@@ -1649,6 +2097,11 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
         save_now(app);
         app->editor.close();
         app->laser.destroy();
+        app->magnifier.destroy();
+        app->spotlight.destroy();
+        app->music.stop();
+        KillTimer(hwnd, kTimerClass);
+        KillTimer(hwnd, kTimerFade);
         app->panel.destroy();
         for (int i = 0; i < app->registered_hotkeys; ++i) {
             UnregisterHotKey(hwnd, i + 1);
@@ -1934,6 +2387,37 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdline, int show) {
     // The teaching controls: made once, shown and hidden from then on.
     app.panel.create(inst, &app);
     register_hotkeys(&app);
+    app.magnifier.set_style(app.settings_.zoom_pct, app.settings_.zoom_size);
+    app.spotlight.set_dim(app.settings_.spot_dim);
+
+    // Clips a crash or power cut left half-finished (".mp4.part") are turned into playable MP4s, in the folder
+    // in use and in the default one, in the background. Nothing is recording yet, so nothing is touched mid-write.
+    {
+        std::vector<std::wstring> dirs = {airscreen::recordings_folder(app.settings_)};
+        airscreen::Settings plain;
+        std::wstring def = airscreen::recordings_folder(plain);
+        if (_wcsicmp(def.c_str(), dirs[0].c_str()) != 0) {
+            dirs.push_back(def);
+        }
+        HWND hw = app.hwnd;
+        try {
+            std::thread([hw, dirs] {
+                std::vector<std::wstring> all;
+                for (const auto &d : dirs) {
+                    auto v = airscreen::Recorder::recover_unfinished(d);
+                    all.insert(all.end(), v.begin(), v.end());
+                }
+                if (!all.empty()) {
+                    auto *p = new std::vector<std::wstring>(std::move(all));
+                    if (!PostMessageW(hw, WM_AIR_RECOVERED, 0, (LPARAM) p)) {
+                        delete p;
+                    }
+                }
+            }).detach();
+        } catch (...) {
+            airscreen::append_log("could not start the clip recovery thread");
+        }
+    }
     if (teach || app.settings_.teach_mode || first_run) {
         app.panel.show(false);
     }
@@ -1946,6 +2430,9 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdline, int show) {
         // Shortcuts work whichever of our windows (main, video surface) has focus.
         if (msg.message == WM_KEYDOWN && msg.hwnd != app.hwnd && app.hwnd && IsChild(app.hwnd, msg.hwnd)) {
             msg.hwnd = app.hwnd;
+        }
+        if (app.editor.translate(msg)) {
+            continue; // undo, redo, paste a picture
         }
         if (app.editor.is_open() && IsDialogMessageW(app.editor.hwnd(), &msg)) {
             continue;

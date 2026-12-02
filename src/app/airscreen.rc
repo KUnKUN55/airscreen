@@ -137,3 +137,85 @@ BEGIN
     PUSHBUTTON      "Rename", IDC_PF_RENAME, 216, 88, 88, 16
     PUSHBUTTON      "Delete", IDC_PF_DELETE, 216, 108, 88, 16
 END
+
+IDD_RECORD DIALOGEX 0, 0, 312, 196
+STYLE DS_SETFONT | DS_MODALFRAME | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU
+CAPTION "Start recording"
+FONT 10, "Segoe UI"
+BEGIN
+    LTEXT           "Subject", -1, 12, 12, 62, 10
+    EDITTEXT        IDC_REC_SUBJECT, 78, 10, 222, 14, ES_AUTOHSCROLL
+    LTEXT           "Lesson topic", -1, 12, 30, 62, 10
+    EDITTEXT        IDC_REC_TOPIC, 78, 28, 222, 14, ES_AUTOHSCROLL
+    LTEXT           "File name", -1, 12, 48, 62, 10
+    EDITTEXT        IDC_REC_NAME, 78, 46, 222, 14, ES_AUTOHSCROLL
+    LTEXT           "Save in", -1, 12, 66, 62, 10
+    EDITTEXT        IDC_REC_DIR, 78, 64, 168, 14, ES_AUTOHSCROLL | ES_READONLY
+    PUSHBUTTON      "Change...", IDC_REC_BROWSE, 250, 63, 50, 15
+    LTEXT           "", IDC_REC_PATH, 12, 86, 288, 20, SS_NOPREFIX
+    LTEXT           "", IDC_REC_SPACE, 12, 110, 288, 34, SS_NOPREFIX
+    AUTOCHECKBOX    "Ask for a name before every recording", IDC_REC_ASK, 12, 152, 220, 12
+    DEFPUSHBUTTON   "Record", IDOK, 192, 172, 52, 16
+    PUSHBUTTON      "Cancel", IDCANCEL, 248, 172, 52, 16
+END
+
+IDD_COUNTDOWN DIALOGEX 0, 0, 280, 150
+STYLE DS_SETFONT | DS_MODALFRAME | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU
+CAPTION "Countdown timer"
+FONT 10, "Segoe UI"
+BEGIN
+    LTEXT           "Text before the time", -1, 12, 12, 80, 10
+    EDITTEXT        IDC_CD_LABEL, 96, 10, 172, 14, ES_AUTOHSCROLL
+    LTEXT           "Time", -1, 12, 32, 80, 10
+    EDITTEXT        IDC_CD_MIN, 96, 30, 30, 14, ES_NUMBER
+    LTEXT           "min", -1, 130, 32, 16, 10
+    EDITTEXT        IDC_CD_SEC, 150, 30, 30, 14, ES_NUMBER
+    LTEXT           "sec", -1, 184, 32, 16, 10
+    PUSHBUTTON      "1 min", IDC_CD_P1, 96, 50, 40, 14
+    PUSHBUTTON      "3 min", IDC_CD_P3, 140, 50, 40, 14
+    PUSHBUTTON      "5 min", IDC_CD_P5, 184, 50, 40, 14
+    PUSHBUTTON      "10 min", IDC_CD_P10, 228, 50, 40, 14
+    LTEXT           "Where on screen", -1, 12, 74, 80, 10
+    COMBOBOX        IDC_CD_POS, 96, 72, 172, 80, CBS_DROPDOWNLIST | WS_TABSTOP
+    AUTOCHECKBOX    "Play a chime when time is up", IDC_CD_SOUND, 96, 92, 172, 12
+    LTEXT           "Students see it on whatever is on air. Press Countdown again to stop it early.", -1, 12, 108, 256, 18
+    DEFPUSHBUTTON   "Start", IDOK, 160, 128, 52, 16
+    PUSHBUTTON      "Cancel", IDCANCEL, 216, 128, 52, 16
+END
+
+IDD_WAITROOM DIALOGEX 0, 0, 320, 226
+STYLE DS_SETFONT | DS_MODALFRAME | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU
+CAPTION "Waiting room before class"
+FONT 10, "Segoe UI"
+BEGIN
+    LTEXT           "Text on screen", -1, 12, 12, 76, 10
+    EDITTEXT        IDC_WR_TITLE, 92, 10, 216, 14, ES_AUTOHSCROLL
+    LTEXT           "Class starts in", -1, 12, 32, 76, 10
+    EDITTEXT        IDC_WR_MIN, 92, 30, 30, 14, ES_NUMBER
+    LTEXT           "minutes", -1, 126, 32, 40, 10
+    LTEXT           "Scene behind it", -1, 12, 52, 76, 10
+    COMBOBOX        IDC_WR_SCENE, 92, 50, 216, 120, CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
+    LTEXT           "Then go to", -1, 12, 72, 76, 10
+    COMBOBOX        IDC_WR_NEXT, 92, 70, 216, 120, CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
+    AUTOCHECKBOX    "Play background music", IDC_WR_PLAY, 12, 94, 160, 12
+    EDITTEXT        IDC_WR_MUSIC, 12, 110, 242, 14, ES_AUTOHSCROLL
+    PUSHBUTTON      "Browse...", IDC_WR_BROWSE, 258, 109, 50, 15
+    LTEXT           "A music file (MP3, WAV, WMA, M4A) plays on a loop and fades out when class starts. A web link (https://...) opens in your browser instead; stop it there.", -1, 12, 128, 296, 26
+    LTEXT           "Volume", -1, 12, 160, 76, 10
+    CONTROL         "", IDC_WR_VOL, "msctls_trackbar32", TBS_HORZ | TBS_NOTICKS | WS_TABSTOP, 88, 156, 220, 16
+    LTEXT           "Saved with this teaching profile, so each subject keeps its own.", -1, 12, 182, 296, 10
+    DEFPUSHBUTTON   "Start", IDOK, 200, 202, 52, 16
+    PUSHBUTTON      "Cancel", IDCANCEL, 256, 202, 52, 16
+END
+
+IDD_UPDATE DIALOGEX 0, 0, 300, 112
+STYLE DS_SETFONT | DS_MODALFRAME | DS_CENTER | WS_POPUP | WS_CAPTION
+CAPTION "AirScreen update required"
+FONT 10, "Segoe UI"
+BEGIN
+    LTEXT           "", IDC_UP_TEXT, 12, 10, 276, 52, SS_NOPREFIX
+    CONTROL         "", IDC_UP_PROGRESS, "msctls_progress32", WS_BORDER, 12, 68, 276, 10
+    DEFPUSHBUTTON   "Update now", IDOK, 168, 88, 60, 16
+    PUSHBUTTON      "Download page", IDC_UP_PAGE, 12, 88, 60, 16
+    PUSHBUTTON      "Quit AirScreen", IDCANCEL, 232, 88, 56, 16
+END

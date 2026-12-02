@@ -17,6 +17,7 @@ namespace {
 constexpr int kScene = 100; // + scene index
 constexpr int kQuick = 300; // + index into the quick buttons
 constexpr int kRec = 400, kPause = 401, kStop = 402, kPreview = 403, kEdit = 404, kMore = 405, kLaser = 406, kFreeze = 407;
+constexpr int kZoom = 408, kSpot = 409, kTimer = 410, kWait = 411;
 constexpr UINT kTimerTick = 1;
 
 enum : UINT {
@@ -36,6 +37,15 @@ enum : UINT {
     kMenuSettings,
     kMenuHide,
     kMenuLaser,
+    kMenuZoom,
+    kMenuZoomHold,
+    kMenuSpot,
+    kMenuTimer,
+    kMenuTimerAdd,
+    kMenuWait,
+    kMenuZoomLevel = 40, // + index
+    kMenuZoomSize = 48,  // + index
+    kMenuSpotDim = 52,   // + index
     kMenuLaserColor = 60, // + color index
     kMenuLaserSize = 70,  // + size index
     kMenuSnippet = 100,  // + snippet index
@@ -617,6 +627,48 @@ void ControlPanel::layout(HDC hdc, int width) {
         }
         y += bh + dpi(14);
 
+        // Classroom tools: the magnifier, the spotlight, a countdown and the waiting room.
+        labels_.push_back({{pad, y}, L"Zoom  ·  spotlight  ·  time"});
+        y += dpi(30);
+        {
+            int quarter = (inner - gap * 3) / 4;
+            const struct {
+                int id;
+                std::wstring label, tip;
+                bool on;
+            } tools[4] = {
+                {kZoom, st.zoom ? L"Zoom on" : (st.zoom_hold ? L"Zoom (hold)" : L"Zoom"),
+                 st.zoom ? L"Put the magnifier away   (Ctrl+Alt+Z)"
+                         : L"A magnifying lens follows the mouse   (Ctrl+Alt+Z). Ctrl+Alt+wheel zooms in and out. "
+                           L"Or ⋯ → Classroom tools → Hold the wheel button to zoom",
+                 st.zoom || st.zoom_hold},
+                {kSpot, st.spotlight ? L"Spot on" : L"Spotlight",
+                 st.spotlight ? L"Light the whole screen again   (Ctrl+Alt+D)"
+                              : L"Darken everything but an area you drag out   (Ctrl+Alt+D)",
+                 st.spotlight},
+                {kTimer, st.countdown ? L"⏱ " + st.countdown_text : L"Timer",
+                 st.countdown ? L"Stop the countdown   (Ctrl+Alt+K).  ⋯ → Classroom tools adds a minute"
+                              : L"A countdown on screen, e.g. for an exercise   (Ctrl+Alt+K)",
+                 st.countdown && !st.waiting},
+                {kWait, st.waiting ? L"Start class" : L"Waiting",
+                 st.waiting ? L"End the waiting room and start class now   (Ctrl+Alt+W)"
+                            : L"Waiting room before class: a countdown to the start, with music   (Ctrl+Alt+W)",
+                 st.waiting},
+            };
+            for (int i = 0; i < 4; ++i) {
+                Button b;
+                b.id = tools[i].id;
+                int l = pad + (quarter + gap) * i;
+                b.rc = {l, y, i == 3 ? pad + inner : l + quarter, y + bh};
+                b.label = tools[i].label;
+                b.tip = tools[i].tip;
+                b.style = Toggle;
+                b.on = tools[i].on;
+                buttons_.push_back(b);
+            }
+        }
+        y += bh + dpi(14);
+
         // Less frequent things.
         int third = (inner - gap * 2) / 3;
         const struct {
@@ -944,6 +996,19 @@ void ControlPanel::click(int id) {
         host_->run(Action::Laser);
     } else if (id == kFreeze) {
         host_->run(Action::Freeze);
+    } else if (id == kZoom) {
+        TeachStatus st = host_->status();
+        if (st.zoom_hold && !st.zoom) {
+            host_->set_zoom_hold(false); // "Zoom (hold)" lit: a click puts it away
+        } else {
+            host_->run(Action::Zoom);
+        }
+    } else if (id == kSpot) {
+        host_->run(Action::Spotlight);
+    } else if (id == kTimer) {
+        host_->run(Action::Countdown);
+    } else if (id == kWait) {
+        host_->run(Action::WaitingRoom);
     }
     refresh();
 }
@@ -996,6 +1061,37 @@ void ControlPanel::more_menu() {
         AppendMenuW(las, MF_STRING | (s.laser_size == (int) i ? MF_CHECKED : 0), kMenuLaserSize + i, sizes[i]);
     }
     AppendMenuW(m, MF_POPUP, (UINT_PTR) las, L"Laser pointer");
+    HMENU cls = CreatePopupMenu();
+    AppendMenuW(cls, MF_STRING | (st.zoom ? MF_CHECKED : 0), kMenuZoom, L"Magnifier on\tCtrl+Alt+Z");
+    AppendMenuW(cls, MF_STRING | (st.zoom_hold ? MF_CHECKED : 0), kMenuZoomHold,
+                L"Hold the wheel button to zoom (in any app)");
+    HMENU zl = CreatePopupMenu();
+    const int zooms[] = {150, 200, 300, 400};
+    for (UINT i = 0; i < 4; ++i) {
+        wchar_t z[32];
+        swprintf_s(z, L"%d%%", zooms[i]);
+        AppendMenuW(zl, MF_STRING | (s.zoom_pct == zooms[i] ? MF_CHECKED : 0), kMenuZoomLevel + i, z);
+    }
+    AppendMenuW(zl, MF_SEPARATOR, 0, nullptr);
+    const wchar_t *lens[] = {L"Small lens", L"Medium lens", L"Large lens"};
+    for (UINT i = 0; i < 3; ++i) {
+        AppendMenuW(zl, MF_STRING | (s.zoom_size == (int) i ? MF_CHECKED : 0), kMenuZoomSize + i, lens[i]);
+    }
+    AppendMenuW(cls, MF_POPUP, (UINT_PTR) zl, L"Magnifier zoom and size");
+    AppendMenuW(cls, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(cls, MF_STRING, kMenuSpot, st.spotlight ? L"Spotlight off\tCtrl+Alt+D" : L"Spotlight an area…\tCtrl+Alt+D");
+    HMENU dim = CreatePopupMenu();
+    const int dims[] = {50, 70, 85};
+    const wchar_t *dim_names[] = {L"Light", L"Medium", L"Dark"};
+    for (UINT i = 0; i < 3; ++i) {
+        AppendMenuW(dim, MF_STRING | (s.spot_dim == dims[i] ? MF_CHECKED : 0), kMenuSpotDim + i, dim_names[i]);
+    }
+    AppendMenuW(cls, MF_POPUP, (UINT_PTR) dim, L"How dark the rest goes");
+    AppendMenuW(cls, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(cls, MF_STRING, kMenuTimer, st.countdown && !st.waiting ? L"Stop the countdown\tCtrl+Alt+K" : L"Countdown timer…\tCtrl+Alt+K");
+    AppendMenuW(cls, MF_STRING | (st.countdown ? 0 : MF_GRAYED), kMenuTimerAdd, L"Add one minute");
+    AppendMenuW(cls, MF_STRING, kMenuWait, st.waiting ? L"Start class now\tCtrl+Alt+W" : L"Waiting room before class…\tCtrl+Alt+W");
+    AppendMenuW(m, MF_POPUP, (UINT_PTR) cls, L"Classroom tools");
     AppendMenuW(m, MF_STRING, kMenuKeep, L"Keep these changes in the scene");
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     HMENU profs = CreatePopupMenu();
@@ -1072,7 +1168,48 @@ void ControlPanel::more_menu() {
     case kMenuLaser:
         host_->run(Action::Laser);
         break;
+    case kMenuZoom:
+        host_->run(Action::Zoom);
+        break;
+    case kMenuZoomHold:
+        host_->set_zoom_hold(!st.zoom_hold);
+        break;
+    case kMenuSpot:
+        host_->run(Action::Spotlight);
+        break;
+    case kMenuTimer:
+        if (st.waiting) {
+            break; // the waiting room's own countdown: ended from its button
+        }
+        host_->run(Action::Countdown);
+        break;
+    case kMenuTimerAdd:
+        host_->add_countdown_time(60);
+        break;
+    case kMenuWait:
+        host_->run(Action::WaitingRoom);
+        break;
     default:
+        if (cmd >= kMenuZoomLevel && cmd < kMenuZoomLevel + 4) {
+            const int zooms[] = {150, 200, 300, 400};
+            s.zoom_pct = zooms[cmd - kMenuZoomLevel];
+            host_->save_settings();
+            host_->prefs_changed();
+            break;
+        }
+        if (cmd >= kMenuZoomSize && cmd < kMenuZoomSize + 3) {
+            s.zoom_size = (int) (cmd - kMenuZoomSize);
+            host_->save_settings();
+            host_->prefs_changed();
+            break;
+        }
+        if (cmd >= kMenuSpotDim && cmd < kMenuSpotDim + 3) {
+            const int dims[] = {50, 70, 85};
+            s.spot_dim = dims[cmd - kMenuSpotDim];
+            host_->save_settings();
+            host_->prefs_changed();
+            break;
+        }
         if (cmd >= kMenuLaserColor && cmd < kMenuLaserColor + 4) {
             s.laser_color = (int) (cmd - kMenuLaserColor);
             host_->save_settings();

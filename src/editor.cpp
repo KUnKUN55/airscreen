@@ -6,12 +6,16 @@
 #include <commctrl.h>
 #include <commdlg.h>
 #include <dwmapi.h>
+#include <shellapi.h>
+#include <objidl.h>
+#include <gdiplus.h>
 #include <algorithm>
 #include <cmath>
 #include <cwchar>
 
 #pragma comment(lib, "comctl32.lib")
 #pragma comment(lib, "comdlg32.lib")
+#pragma comment(lib, "shell32.lib")
 
 namespace airscreen {
 namespace {
@@ -41,6 +45,8 @@ enum : int {
     IDE_LDUP,
     IDE_LDEL,
     IDE_SNAP,
+    IDE_UNDO,
+    IDE_REDO,
     IDE_LAYERS = 2060,
     IDE_LAYERS_LABEL,
     IDP_SCENE_NAME = 2100,
@@ -76,6 +82,7 @@ enum : int {
     IDP_BORDER_COLOR,
     IDP_THICKNESS,
     IDP_PICTURE,
+    IDP_SHAPE,
 };
 
 // Which settings a row belongs to; the panel shows only the groups of what is selected.
@@ -88,6 +95,7 @@ enum : unsigned {
     G_FRAME = 32,
     G_IMAGE = 64,
     G_PAD = 128,
+    G_SHAPE = 256,
 };
 
 enum : UINT {
@@ -108,11 +116,85 @@ enum : UINT {
     M_OR_FORWARD,
     M_OR_BACKWARD,
     M_OR_BACK,
+    M_ADD_PASTE = 10,
     M_SNIP = 100,     // + index: insert
     M_SNIP_DEL = 300, // + index: remove
+    M_SHAPE = 500,    // + ShapeKind
+    M_STICKER = 550,  // + index into kStickers
 };
 
-const wchar_t *kTypeName[] = {L"Screen", L"Text", L"Picture", L"Frame"};
+const wchar_t *kTypeName[] = {L"Screen", L"Text", L"Picture", L"Frame", L"Shape"};
+const wchar_t *kShapeName[] = {L"Rectangle", L"Rounded rectangle", L"Circle / ellipse", L"Triangle", L"Arrow",
+                               L"Star",      L"Heart",             L"Check mark",       L"Cross",    L"Speech bubble"};
+static_assert(sizeof(kShapeName) / sizeof(kShapeName[0]) == (size_t) ShapeKind::Count, "one name per shape");
+
+// Ready-made stickers: shapes with their colours, and text badges teachers put next to what matters.
+struct Sticker {
+    const wchar_t *menu;
+    bool text;
+    ShapeKind shape;
+    const wchar_t *label; // text badges
+    uint32_t fill, fill2, ink;
+    BoxStyle box;
+    float thickness;
+    float w, h;
+};
+const Sticker kStickers[] = {
+    {L"Gold star", false, ShapeKind::Star, nullptr, 0xfffbbf24, 0, 0xffffffff, BoxStyle::Solid, 0.003f, 0.09f, 0.16f},
+    {L"Green check mark", false, ShapeKind::Check, nullptr, 0xff22c55e, 0, 0, BoxStyle::Solid, 0, 0.09f, 0.16f},
+    {L"Red cross", false, ShapeKind::Cross, nullptr, 0xffef4444, 0, 0, BoxStyle::Solid, 0, 0.08f, 0.142f},
+    {L"Heart", false, ShapeKind::Heart, nullptr, 0xfff43f5e, 0, 0, BoxStyle::Solid, 0, 0.09f, 0.15f},
+    {L"Orange arrow", false, ShapeKind::Arrow, nullptr, 0xfff97316, 0, 0xffffffff, BoxStyle::Solid, 0.002f, 0.15f, 0.13f},
+    {L"Circle it (red ring)", false, ShapeKind::Ellipse, nullptr, 0, 0, 0xffef4444, BoxStyle::None, 0.007f, 0.2f, 0.25f},
+    {L"Speech bubble", false, ShapeKind::Bubble, nullptr, 0xffffffff, 0, 0xff14213d, BoxStyle::Solid, 0.003f, 0.22f, 0.22f},
+    {L"\"สำคัญ!\" badge", true, ShapeKind::Rectangle, L"สำคัญ!", 0xffdc2626, 0, 0xffffffff, BoxStyle::Solid, 0, 0.16f, 0.09f},
+    {L"\"จำให้ได้!\" badge", true, ShapeKind::Rectangle, L"จำให้ได้!", 0xfff59e0b, 0, 0xff1c1917, BoxStyle::Solid, 0, 0.2f, 0.09f},
+    {L"\"ออกสอบ!\" badge", true, ShapeKind::Rectangle, L"ออกสอบ!", 0xff7c3aed, 0xffdb2777, 0xffffffff, BoxStyle::Gradient, 0, 0.18f, 0.09f},
+    {L"\"เยี่ยมมาก!\" badge", true, ShapeKind::Rectangle, L"เยี่ยมมาก!", 0xff16a34a, 0, 0xffffffff, BoxStyle::Solid, 0, 0.2f, 0.09f},
+    {L"\"เกร็ดความรู้\" badge", true, ShapeKind::Rectangle, L"เกร็ดความรู้", 0xff2563eb, 0, 0xffffffff, BoxStyle::Solid, 0, 0.22f, 0.09f},
+};
+
+bool is_picture_file(const std::wstring &f) {
+    size_t dot = f.find_last_of(L'.');
+    if (dot == std::wstring::npos) {
+        return false;
+    }
+    std::wstring ext = f.substr(dot + 1);
+    for (auto &c : ext) {
+        c = (wchar_t) towlower(c);
+    }
+    for (auto *e : {L"png", L"jpg", L"jpeg", L"bmp", L"gif", L"tif", L"tiff"}) {
+        if (ext == e) {
+            return true;
+        }
+    }
+    return false;
+}
+
+std::wstring images_dir() {
+    std::wstring dir = app_data_dir() + L"\\images";
+    CreateDirectoryW(dir.c_str(), nullptr);
+    return dir;
+}
+
+bool png_encoder(CLSID &out) {
+    UINT n = 0, size = 0;
+    if (Gdiplus::GetImageEncodersSize(&n, &size) != Gdiplus::Ok || size == 0) {
+        return false;
+    }
+    std::vector<BYTE> buf(size);
+    auto *codecs = (Gdiplus::ImageCodecInfo *) buf.data();
+    if (Gdiplus::GetImageEncoders(n, size, codecs) != Gdiplus::Ok) {
+        return false;
+    }
+    for (UINT i = 0; i < n; ++i) {
+        if (wcscmp(codecs[i].MimeType, L"image/png") == 0) {
+            out = codecs[i].Clsid;
+            return true;
+        }
+    }
+    return false;
+}
 
 std::wstring get_text(HWND h) {
     int n = GetWindowTextLengthW(h);
@@ -234,9 +316,11 @@ void SceneEditor::open(HINSTANCE inst, TeachHost *host, bool preview_only) {
     }
     build();
     layout();
+    reset_history();
     fill_scene_list();
     fill_layer_list();
     load_props();
+    DragAcceptFiles(hwnd_, TRUE); // pictures dropped on the editor become layers
     host->video().attach_preview(preview_);
     hide_from_capture(hwnd_, s.hide_controls);
     set_mode(preview_only ? ModeLive : ModeScene);
@@ -276,6 +360,7 @@ void SceneEditor::scenes_changed() {
     if (!hwnd_) {
         return;
     }
+    commit(0); // a scene added, removed or reordered, text kept from the control panel: one step each
     cur_ = std::clamp(cur_, 0, (int) host_->profile().scenes.size() - 1);
     if (!scene().find(sel_)) {
         sel_ = 0;
@@ -352,6 +437,8 @@ void SceneEditor::build() {
     bottom_ = {make(L"BUTTON", L"+ Add ▾", btn, IDE_ADD),        make(L"BUTTON", L"Align ▾", btn, IDE_ALIGN),
                make(L"BUTTON", L"Order ▾", btn, IDE_ORDER),      make(L"BUTTON", L"Duplicate", btn, IDE_LDUP),
                make(L"BUTTON", L"Delete", btn, IDE_LDEL),
+               make(L"BUTTON", L"↶ Undo", btn, IDE_UNDO),
+               make(L"BUTTON", L"↷ Redo", btn, IDE_REDO),
                make(L"BUTTON", L"Snap to guides", WS_TABSTOP | BS_AUTOCHECKBOX, IDE_SNAP)};
     CheckDlgButton(hwnd_, IDE_SNAP, BST_CHECKED);
 
@@ -422,6 +509,14 @@ void SceneEditor::build() {
     add_row(G_TEXT, L"Align", {align});
     add_row(G_TEXT, L"Saved text",
             {P(L"BUTTON", L"Save…", btn, IDP_SAVE_SNIP), P(L"BUTTON", L"Use ▾", btn, IDP_INSERT_SNIP)});
+
+    add_row(G_SHAPE, L"SHAPE", {});
+    HWND shape = P(L"COMBOBOX", L"", cb, IDP_SHAPE);
+    for (auto *s : kShapeName) {
+        SendMessageW(shape, CB_ADDSTRING, 0, (LPARAM) s);
+    }
+    add_row(G_SHAPE, L"Shape", {shape});
+    add_row(G_SHAPE, L"", {P(L"STATIC", L"Fill below, outline under Border. Shift-drag a corner to keep it in proportion.", SS_LEFT, -1)}, 40);
 
     add_row(G_BOX, L"BACKGROUND", {});
     HWND box = P(L"COMBOBOX", L"", cb, IDP_BOX);
@@ -545,7 +640,8 @@ void SceneEditor::layout() {
         int tx = cx, ty = H - pad - bh;
         const struct {
             int id, w;
-        } tools[] = {{IDE_ADD, 84}, {IDE_ALIGN, 76}, {IDE_ORDER, 76}, {IDE_LDUP, 80}, {IDE_LDEL, 66}, {IDE_SNAP, 130}};
+        } tools[] = {{IDE_ADD, 84},  {IDE_ALIGN, 76}, {IDE_ORDER, 76}, {IDE_LDUP, 80},
+                     {IDE_LDEL, 66}, {IDE_UNDO, 70},  {IDE_REDO, 70},  {IDE_SNAP, 130}};
         for (auto &t : tools) {
             place(t.id, tx, ty, dpi(t.w), bh);
             tx += dpi(t.w) + dpi(6);
@@ -572,6 +668,9 @@ void SceneEditor::layout_props() {
             break;
         case LayerType::Image:
             groups |= G_IMAGE;
+            break;
+        case LayerType::Shape:
+            groups |= G_SHAPE | G_BOX | G_FRAME;
             break;
         }
     }
@@ -723,6 +822,7 @@ void SceneEditor::load_props() {
         track(IDP_RADIUS, l->radius * 1000);
         track(IDP_PADDING, l->padding * 1000);
         track(IDP_THICKNESS, l->thickness * 2000);
+        combo(IDP_SHAPE, (int) l->shape);
         std::wstring file = l->path.empty() ? L"Choose picture…" : l->path.substr(l->path.find_last_of(L'\\') + 1);
         set(IDP_PICTURE, file);
     }
@@ -745,6 +845,8 @@ void SceneEditor::update_buttons() {
     EnableWindow(GetDlgItem(hwnd_, IDE_LDUP), layer);
     EnableWindow(GetDlgItem(hwnd_, IDE_LDEL), layer);
     EnableWindow(GetDlgItem(hwnd_, IDE_DELETE), host_->profile().scenes.size() > 1);
+    EnableWindow(GetDlgItem(hwnd_, IDE_UNDO), !undo_.empty());
+    EnableWindow(GetDlgItem(hwnd_, IDE_REDO), !redo_.empty());
     const int ids[4] = {IDE_MODE_SCENE, IDE_MODE_LIVE, IDE_MODE_IPAD, IDE_MODE_COMP};
     for (int i = 0; i < 4; ++i) {
         CheckDlgButton(hwnd_, ids[i], i == mode_ ? BST_CHECKED : BST_UNCHECKED);
@@ -804,8 +906,250 @@ void SceneEditor::edited(bool structure) {
     if (on_air && !instant) {
         pending_ = true;
     }
+    if (drag_ == DragNone) {
+        commit(edit_key_); // a drag is one step, taken when the mouse is let go
+    }
+    edit_key_ = 0;
     update_preview();
     update_buttons();
+}
+
+void SceneEditor::reset_history() {
+    undo_.clear();
+    redo_.clear();
+    base_ = {host_->profile().scenes, cur_, sel_};
+    base_text_ = scenes_text(base_.scenes);
+    history_of_ = host_->profile().name;
+    last_key_ = 0;
+}
+
+void SceneEditor::commit(int key) {
+    if (!hwnd_) {
+        return;
+    }
+    const Profile &p = host_->profile();
+    if (p.name != history_of_) {
+        reset_history(); // another profile: its own history starts here
+        return;
+    }
+    std::string now_text = scenes_text(p.scenes);
+    if (now_text == base_text_) {
+        base_.cur = cur_;
+        base_.sel = sel_;
+        return;
+    }
+    ULONGLONG now = GetTickCount64();
+    bool merge = key != 0 && key == last_key_ && now - last_time_ < 1500 && !undo_.empty();
+    if (!merge) {
+        undo_.push_back(std::move(base_));
+        if (undo_.size() > 100) {
+            undo_.erase(undo_.begin());
+        }
+    }
+    redo_.clear();
+    base_ = {p.scenes, cur_, sel_};
+    base_text_ = std::move(now_text);
+    last_key_ = key;
+    last_time_ = now;
+}
+
+void SceneEditor::restore(const Snapshot &s) {
+    Profile &p = host_->profile();
+    p.scenes = s.scenes;
+    cur_ = std::clamp(s.cur, 0, (int) p.scenes.size() - 1);
+    sel_ = s.sel;
+    base_ = s;
+    base_.cur = cur_;
+    base_text_ = scenes_text(p.scenes);
+    last_key_ = 0;
+    drag_ = DragNone;
+    host_->scenes_changed(); // saves, and refreshes the lists here (nothing new to commit: it matches base_)
+    bool instant = host_->settings().apply_mode == 0;
+    host_->scene_changed(host_->live_index(), instant);
+    if (!instant) {
+        pending_ = true;
+    }
+    fill_scene_list();
+    fill_layer_list();
+    load_props();
+    update_preview();
+    update_buttons();
+}
+
+void SceneEditor::undo() {
+    commit(0); // anything not yet recorded becomes the step undone
+    if (undo_.empty()) {
+        return;
+    }
+    Snapshot back = std::move(undo_.back());
+    undo_.pop_back();
+    redo_.push_back({host_->profile().scenes, cur_, sel_});
+    restore(back);
+}
+
+void SceneEditor::redo() {
+    if (redo_.empty()) {
+        return;
+    }
+    Snapshot fwd = std::move(redo_.back());
+    redo_.pop_back();
+    undo_.push_back({host_->profile().scenes, cur_, sel_});
+    std::vector<Snapshot> keep = std::move(redo_);
+    restore(fwd);
+    redo_ = std::move(keep); // restore() goes through commit(), which would clear what is left to redo
+}
+
+bool SceneEditor::translate(const MSG &msg) {
+    if (!hwnd_ || msg.message != WM_KEYDOWN || GetAncestor(msg.hwnd, GA_ROOT) != hwnd_) {
+        return false;
+    }
+    if (!(GetKeyState(VK_CONTROL) & 0x8000) || (GetKeyState(VK_MENU) & 0x8000)) {
+        return false;
+    }
+    wchar_t cls[32] = {};
+    GetClassNameW(msg.hwnd, cls, 32);
+    if (!_wcsicmp(cls, L"Edit")) {
+        return false; // typing: the box's own undo and paste
+    }
+    bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+    if (msg.wParam == 'Z' && !shift) {
+        undo();
+        return true;
+    }
+    if (msg.wParam == 'Y' || (msg.wParam == 'Z' && shift)) {
+        redo();
+        return true;
+    }
+    if (msg.wParam == 'V' && !preview_only_) {
+        if (!paste_picture()) {
+            MessageBeep(MB_ICONASTERISK);
+        }
+        return true;
+    }
+    return false;
+}
+
+void SceneEditor::add_shape(ShapeKind kind) {
+    Profile &p = host_->profile();
+    Layer l = make_layer(LayerType::Shape, p);
+    l.shape = kind;
+    l.name = kShapeName[(int) kind];
+    if (kind == ShapeKind::Arrow) {
+        l.w = 0.18f, l.h = 0.14f;
+    } else if (kind == ShapeKind::Bubble) {
+        l.w = 0.24f, l.h = 0.24f;
+        l.box_color = 0xffffffff;
+        l.color = 0xff14213d;
+    }
+    l.x = 0.5f - l.w / 2;
+    l.y = 0.5f - l.h / 2;
+    scene().layers.push_back(l);
+    sel_ = l.id;
+    edited(true);
+    load_props();
+}
+
+void SceneEditor::add_sticker(int index) {
+    if (index < 0 || index >= (int) (sizeof(kStickers) / sizeof(kStickers[0]))) {
+        return;
+    }
+    const Sticker &st = kStickers[index];
+    Profile &p = host_->profile();
+    Layer l = make_layer(st.text ? LayerType::Text : LayerType::Shape, p);
+    if (st.text) {
+        l.name = std::wstring(L"Badge: ") + st.label;
+        l.text = st.label;
+        l.font = 0.06f;
+        l.bold = true;
+        l.align = 1;
+        l.padding = 0.012f;
+        l.radius = 0.02f;
+        l.box_opacity = 1.f;
+    } else {
+        l.shape = st.shape;
+        l.name = st.menu;
+        l.box_opacity = 1.f;
+    }
+    l.box = st.box;
+    l.box_on = true;
+    l.box_color = st.fill;
+    l.box_color2 = st.fill2 ? st.fill2 : st.fill;
+    l.color = st.ink;
+    l.thickness = st.thickness;
+    l.w = st.w;
+    l.h = st.h;
+    // Each new one a little lower and to the right, so a few in a row don't hide one another.
+    int n = 0;
+    for (auto &o : scene().layers) {
+        n += o.name == l.name;
+    }
+    l.x = std::clamp(0.5f - l.w / 2 + 0.03f * (float) (n % 5), 0.f, 1.f - l.w);
+    l.y = std::clamp(0.5f - l.h / 2 + 0.05f * (float) (n % 5), 0.f, 1.f - l.h);
+    scene().layers.push_back(l);
+    sel_ = l.id;
+    edited(true);
+    load_props();
+}
+
+bool SceneEditor::import_picture(const std::wstring &file, float fx, float fy) {
+    if (!is_picture_file(file) || Studio::load_picture(file, 16, 16, false).empty()) {
+        return false;
+    }
+    const wchar_t *name = wcsrchr(file.c_str(), L'\\');
+    wchar_t prefix[32];
+    swprintf_s(prefix, L"\\%llx_", (unsigned long long) GetTickCount64());
+    std::wstring copy = images_dir() + prefix + (name ? name + 1 : file.c_str());
+    Profile &p = host_->profile();
+    Layer l = make_layer(LayerType::Image, p);
+    l.path = CopyFileW(file.c_str(), copy.c_str(), FALSE) ? copy : file;
+    size_t slash = file.find_last_of(L'\\');
+    l.name = slash == std::wstring::npos ? file : file.substr(slash + 1);
+    // Sized to the picture's own shape, about a quarter of the canvas high.
+    Gdiplus::Bitmap probe(l.path.c_str());
+    float aspect = probe.GetLastStatus() == Gdiplus::Ok && probe.GetHeight() ? (float) probe.GetWidth() / (float) probe.GetHeight() : 1.f;
+    l.h = 0.25f;
+    l.w = std::clamp(l.h * aspect * 9.f / 16.f, 0.04f, 0.9f);
+    l.x = std::clamp(fx - l.w / 2, 0.f, 1.f - l.w);
+    l.y = std::clamp(fy - l.h / 2, 0.f, 1.f - l.h);
+    scene().layers.push_back(l);
+    sel_ = l.id;
+    edited(true);
+    load_props();
+    return true;
+}
+
+bool SceneEditor::paste_picture() {
+    if (!OpenClipboard(hwnd_)) {
+        return false;
+    }
+    bool ok = false;
+    if (HANDLE drop = GetClipboardData(CF_HDROP)) {
+        // Files copied in Explorer.
+        UINT n = DragQueryFileW((HDROP) drop, 0xFFFFFFFF, nullptr, 0);
+        for (UINT i = 0; i < n && i < 20; ++i) {
+            wchar_t f[MAX_PATH];
+            if (DragQueryFileW((HDROP) drop, i, f, MAX_PATH)) {
+                ok |= import_picture(f, 0.5f + 0.03f * (float) i, 0.5f + 0.04f * (float) i);
+            }
+        }
+    } else if (HANDLE bmp = GetClipboardData(CF_BITMAP)) {
+        // A screenshot or a picture copied from a browser or Office: saved as PNG beside the settings.
+        Gdiplus::Bitmap pic((HBITMAP) bmp, (HPALETTE) GetClipboardData(CF_PALETTE));
+        CLSID png;
+        if (pic.GetLastStatus() == Gdiplus::Ok && png_encoder(png)) {
+            wchar_t name[64];
+            swprintf_s(name, L"\\pasted_%llx.png", (unsigned long long) GetTickCount64());
+            std::wstring path = images_dir() + name;
+            if (pic.Save(path.c_str(), &png, nullptr) == Gdiplus::Ok) {
+                CloseClipboard();
+                bool added = import_picture(path, 0.5f, 0.5f);
+                DeleteFileW(path.c_str()); // import_picture() kept its own copy
+                return added;
+            }
+        }
+    }
+    CloseClipboard();
+    return ok;
 }
 
 bool SceneEditor::pick_color(uint32_t &argb) {
@@ -886,7 +1230,23 @@ void SceneEditor::layer_menu(int which) {
         AppendMenuW(m, MF_STRING, M_ADD_COMPUTER, L"Computer screen");
         AppendMenuW(m, MF_STRING, M_ADD_TEXT, L"Text");
         AppendMenuW(m, MF_STRING, M_ADD_IMAGE, L"Picture or logo…");
+        AppendMenuW(m, MF_STRING, M_ADD_PASTE, L"Paste picture\tCtrl+V");
         AppendMenuW(m, MF_STRING, M_ADD_FRAME, L"Frame");
+        HMENU shapes = CreatePopupMenu();
+        for (int i = 0; i < (int) ShapeKind::Count; ++i) {
+            AppendMenuW(shapes, MF_STRING, M_SHAPE + (UINT) i, kShapeName[i]);
+        }
+        AppendMenuW(m, MF_POPUP, (UINT_PTR) shapes, L"Shape");
+        HMENU stickers = CreatePopupMenu();
+        for (size_t i = 0; i < sizeof(kStickers) / sizeof(kStickers[0]); ++i) {
+            if (i > 0 && kStickers[i].text && !kStickers[i - 1].text) {
+                AppendMenuW(stickers, MF_SEPARATOR, 0, nullptr);
+            }
+            AppendMenuW(stickers, MF_STRING, M_STICKER + (UINT) i, kStickers[i].menu);
+        }
+        AppendMenuW(m, MF_POPUP, (UINT_PTR) stickers, L"Sticker");
+        AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(m, MF_STRING | MF_GRAYED, 0, L"Tip: drop picture files on this window");
     } else if (which == IDE_ALIGN) {
         AppendMenuW(m, MF_STRING, M_AL_CENTER, L"Centre");
         AppendMenuW(m, MF_STRING, M_AL_TOP, L"Top centre");
@@ -908,6 +1268,21 @@ void SceneEditor::layer_menu(int which) {
     UINT cmd = (UINT) TrackPopupMenu(m, TPM_RETURNCMD | TPM_BOTTOMALIGN, r.left, r.top, 0, hwnd_, nullptr);
     DestroyMenu(m);
     if (!cmd) {
+        return;
+    }
+    if (cmd >= M_SHAPE && cmd < M_SHAPE + (UINT) ShapeKind::Count) {
+        add_shape((ShapeKind) (cmd - M_SHAPE));
+        return;
+    }
+    if (cmd >= M_STICKER && cmd < M_STICKER + sizeof(kStickers) / sizeof(kStickers[0])) {
+        add_sticker((int) (cmd - M_STICKER));
+        return;
+    }
+    if (cmd == M_ADD_PASTE) {
+        if (!paste_picture()) {
+            MessageBoxW(hwnd_, L"There's no picture on the clipboard. Copy a picture (or picture files) first.",
+                        L"AirScreen", MB_OK | MB_ICONINFORMATION);
+        }
         return;
     }
     if (cmd >= M_ADD_IPAD && cmd <= M_ADD_FRAME) {
@@ -1125,6 +1500,12 @@ void SceneEditor::on_command(int id, int code, HWND ctl) {
         case IDE_ORDER:
             layer_menu(id);
             return;
+        case IDE_UNDO:
+            undo();
+            return;
+        case IDE_REDO:
+            redo();
+            return;
         case IDE_LDUP:
             if (Layer *l = selected()) {
                 Layer c = *l;
@@ -1168,7 +1549,10 @@ void SceneEditor::on_command(int id, int code, HWND ctl) {
         return;
     }
 
-    // Properties.
+    // Properties. Typing in a box is one undo step per pause, not one per letter.
+    if (code == EN_CHANGE) {
+        edit_key_ = id;
+    }
     Scene &s = scene();
     Layer *l = selected();
     switch (id) {
@@ -1329,6 +1713,23 @@ void SceneEditor::on_command(int id, int code, HWND ctl) {
         }
         break;
     }
+    case IDP_SHAPE:
+        if (code == CBN_SELCHANGE) {
+            int k = (int) SendMessageW(ctl, CB_GETCURSEL, 0, 0);
+            if (k >= 0 && k < (int) ShapeKind::Count) {
+                bool default_name = false;
+                for (auto *n : kShapeName) {
+                    default_name |= l->name == n;
+                }
+                l->shape = (ShapeKind) k;
+                if (default_name || l->name == L"Shape") {
+                    l->name = kShapeName[k];
+                    SetDlgItemTextW(props_, IDP_NAME, l->name.c_str());
+                }
+                edited(true);
+            }
+        }
+        break;
     }
 }
 
@@ -1341,6 +1742,7 @@ void SceneEditor::on_scroll(HWND ctl) {
         return;
     }
     float v = (float) SendMessageW(ctl, TBM_GETPOS, 0, 0);
+    edit_key_ = GetDlgCtrlID(ctl); // one slide of a slider is one undo step
     switch (GetDlgCtrlID(ctl)) {
     case IDP_OPACITY:
         l->opacity = v / 100.f;
@@ -1364,6 +1766,7 @@ void SceneEditor::on_scroll(HWND ctl) {
         l->thickness = v / 2000.f;
         break;
     default:
+        edit_key_ = 0;
         return;
     }
     edited(false);
@@ -1599,7 +2002,9 @@ LRESULT SceneEditor::preview_msg(UINT msg, WPARAM wp, LPARAM lp) {
             if (msg == WM_LBUTTONUP) {
                 ReleaseCapture();
             }
+            commit(0); // the whole drag is one undo step
             update_preview();
+            update_buttons();
         }
         return 0;
     case WM_LBUTTONDBLCLK:
@@ -1667,6 +2072,7 @@ LRESULT SceneEditor::preview_msg(UINT msg, WPARAM wp, LPARAM lp) {
             moved = false;
         }
         if (moved) {
+            edit_key_ = 1; // nudging with the arrow keys: one step per burst
             edited(false);
             load_props();
         }
@@ -1828,6 +2234,41 @@ LRESULT SceneEditor::handle(UINT msg, WPARAM wp, LPARAM lp) {
     case WM_COMMAND:
         on_command(LOWORD(wp), HIWORD(wp), (HWND) lp);
         return 0;
+    case WM_DROPFILES: {
+        // Picture files dropped on the editor: each becomes a layer, where it was dropped if that was on the preview.
+        HDROP drop = (HDROP) wp;
+        POINT pt = {};
+        DragQueryPoint(drop, &pt);
+        MapWindowPoints(hwnd_, preview_, &pt, 1);
+        float fx = 0.5f, fy = 0.5f, x, y;
+        RECT vr = view_rect();
+        if (PtInRect(&vr, pt) && to_canvas(pt, x, y)) {
+            fx = x;
+            fy = y;
+        }
+        UINT n = DragQueryFileW(drop, 0xFFFFFFFF, nullptr, 0);
+        int added = 0, refused = 0;
+        if (!preview_only_) {
+            for (UINT i = 0; i < n && i < 20; ++i) {
+                wchar_t f[MAX_PATH];
+                if (DragQueryFileW(drop, i, f, MAX_PATH)) {
+                    if (import_picture(f, fx + 0.03f * (float) added, fy + 0.04f * (float) added)) {
+                        ++added;
+                    } else {
+                        ++refused;
+                    }
+                }
+            }
+        }
+        DragFinish(drop);
+        if (preview_only_) {
+            MessageBoxW(hwnd_, L"Open Edit scenes to add pictures to a scene.", L"AirScreen", MB_OK | MB_ICONINFORMATION);
+        } else if (refused && !added) {
+            MessageBoxW(hwnd_, L"Only pictures can be dropped here (PNG, JPEG, BMP, GIF or TIFF).", L"AirScreen",
+                        MB_OK | MB_ICONINFORMATION);
+        }
+        return 0;
+    }
     case WM_MEASUREITEM: {
         auto *mi = (MEASUREITEMSTRUCT *) lp;
         mi->itemHeight = dpi(24);
