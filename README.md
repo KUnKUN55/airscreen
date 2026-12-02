@@ -30,7 +30,7 @@ AirScreen turns a Windows PC into a wireless AirPlay receiver. Your iPhone lists
 - No title bar by default, so sharing the AirScreen window in Zoom, Teams or Meet shows only the picture. Drag any empty part to move it, the edges to resize, double-click for full screen, right-click for the menu (Show title bar brings it back)
 - Closing the window quits AirScreen; settings are also in the tray icon menu
 - Optional Start with Windows: waits in the system tray, ready to mirror to
-- Keeps everyone on the latest version: from 1.4.0 on, a newer release is required. AirScreen asks GitHub for the latest release twice a day; when one is out it waits until nothing is on air or recording, then offers **Update now** (or quit). The installer is downloaded from this project's GitHub release, checked against the release's `SHA256SUMS.txt`, and run silently; AirScreen starts again by itself with settings, scenes and recordings kept
+- Keeps everyone on the latest version: from 1.4.1 on, a newer release is required. AirScreen asks GitHub for the latest release twice a day; when one is out it waits until nothing is on air or recording, then offers **Update now** (or quit). The installer is downloaded from this project's GitHub release, checked against the release's `SHA256SUMS.txt`, and run silently; AirScreen starts again by itself with settings, scenes and recordings kept
 
 ## Requirements
 
