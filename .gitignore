@@ -1,5 +1,6 @@
 # AirScreen build artifacts
 /build/
+/build-*/
 /out/
 /.vs/
 /CMakeSettings.json

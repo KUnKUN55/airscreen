@@ -20,6 +20,15 @@ namespace airscreen {
 //
 // It only draws; VideoPipeline owns the device, decides when to render, and hands the canvas to the screen and
 // the recorder. All methods run with the pipeline's D3D11 lock held, except the static ones.
+enum class TransitionKind {
+    Cut = 0,
+    Crossfade = 1,
+    FadeBlack = 2,
+    SlideLeft = 3,
+    SlideRight = 4,
+    Zoom = 5,
+};
+
 class Studio {
 public:
     struct Source {
@@ -40,7 +49,7 @@ public:
     };
     // A picture a scene needs: what to draw, at what size, under which cache key.
     struct Need {
-        enum Kind { Text, Picture, Cover, Label } kind = Text;
+        enum Kind { Text, Picture, Cover, Label, Shape } kind = Text;
         uint64_t key = 0;
         Layer layer;       // Text, Label
         std::wstring path; // Picture, Cover
@@ -63,8 +72,9 @@ public:
     std::vector<Need> needs(const Scene &scene, bool preview) const;
     void put_raster(uint64_t key, const std::vector<uint32_t> &pixels, int w, int h);
 
-    // Makes `scene` live; `fade_s` > 0 cross-fades from what is on the canvas now, 0 cuts.
-    void set_scene(const Scene &scene, double now_s, double fade_s);
+    // Makes `scene` live; `fade_s` > 0 transitions from what is on the canvas now, 0 cuts.
+    void set_scene(const Scene &scene, double now_s, double fade_s,
+                   TransitionKind kind = TransitionKind::Crossfade);
     const Scene &scene() const { return live_; }
     // Nothing to fade from: the next frame starts clean.
     void reset() {
@@ -164,6 +174,7 @@ private:
     bool rendered_ = false; // the canvas holds a finished frame (something to fade from)
     double fade_start_ = 0;
     double fade_len_ = 0.5;
+    TransitionKind transition_ = TransitionKind::Crossfade;
 };
 
 } // namespace airscreen

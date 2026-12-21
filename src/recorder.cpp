@@ -1,4 +1,5 @@
 #include "recorder.h"
+#include "diagnostics.h"
 #include "settings.h"
 
 #include <chrono>
@@ -151,6 +152,62 @@ void finalize_clip(std::wstring part, std::wstring final_path) {
 
 } // namespace
 
+uint64_t Recorder::bytes_per_hour(int canvas_h) {
+    int64_t h = (std::max)(360, canvas_h);
+    int64_t w = h * 16 / 9;
+    int64_t bitrate = w * h * 60 / 8; // as open_video_encoder() sets it
+    bitrate = (std::max)((int64_t) 8000000, (std::min)(bitrate, (int64_t) 60000000));
+    bitrate += 192000; // audio
+    return (uint64_t) bitrate / 8 * 3600;
+}
+
+std::vector<std::wstring> Recorder::recover_unfinished(const std::wstring &dir) {
+    std::vector<std::wstring> saved;
+    if (dir.empty()) {
+        return saved;
+    }
+    // A remux that was cut short leaves "<name>.mp4.tmp": the .part next to it is still the real clip.
+    WIN32_FIND_DATAW fd;
+    HANDLE f = FindFirstFileW((dir + L"\\*.mp4.tmp").c_str(), &fd);
+    if (f != INVALID_HANDLE_VALUE) {
+        do {
+            DeleteFileW((dir + L"\\" + fd.cFileName).c_str());
+        } while (FindNextFileW(f, &fd));
+        FindClose(f);
+    }
+    std::vector<std::wstring> parts;
+    f = FindFirstFileW((dir + L"\\*.mp4.part").c_str(), &fd);
+    if (f == INVALID_HANDLE_VALUE) {
+        return saved;
+    }
+    do {
+        if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
+            parts.push_back(dir + L"\\" + fd.cFileName);
+        }
+    } while (FindNextFileW(f, &fd));
+    FindClose(f);
+    for (const auto &part : parts) {
+        std::wstring final_path = part.substr(0, part.size() - 5); // drop ".part"
+        if (GetFileAttributesW(final_path.c_str()) != INVALID_FILE_ATTRIBUTES) {
+            // Never overwrite a finished clip: the recovered one gets its own name.
+            std::wstring stem = final_path.substr(0, final_path.size() - 4);
+            for (int i = 1; i < 100; ++i) {
+                std::wstring alt = stem + L"_recovered" + (i > 1 ? L"_" + std::to_wstring(i) : L"") + L".mp4";
+                if (GetFileAttributesW(alt.c_str()) == INVALID_FILE_ATTRIBUTES) {
+                    final_path = alt;
+                    break;
+                }
+            }
+        }
+        rlog("recovering an unfinished clip: %s", utf8(part).c_str());
+        finalize_clip(part, final_path);
+        if (GetFileAttributesW(final_path.c_str()) != INVALID_FILE_ATTRIBUTES) {
+            saved.push_back(final_path);
+        }
+    }
+    return saved;
+}
+
 struct Recorder::Out {
     AVFormatContext *fmt = nullptr;
     AVCodecContext *venc = nullptr;
@@ -164,10 +221,11 @@ struct Recorder::Out {
     // Audio mix: interleaved stereo float, mix[0] being sample mix_pos (48 kHz, from the part's start).
     std::vector<float> mix;
     int64_t mix_pos = 0;
-    int64_t src_next[2] = {INT64_MIN, INT64_MIN}; // where each source (0 iPhone, 1 mic) continues
-    int64_t src_last_local[2] = {0, 0};           // local time of each source's latest chunk
+    int64_t src_next[3] = {INT64_MIN, INT64_MIN, INT64_MIN}; // 0 iPhone, 1 mic, 2 desktop loopback
+    int64_t src_last_local[3] = {0, 0, 0};                   // local time of each source's latest chunk
     int w = 0;
     int h = 0;
+    bool is_mkv = false;
     int64_t part_base_us = 0;
     int64_t last_vpts = -1;
     AVFrame *last_frame = nullptr; // latest picture, for repeating while the screen is still
@@ -189,6 +247,87 @@ Recorder::~Recorder() {
         p.second->Release();
     }
     pool_.clear();
+    if (ctx_) {
+        ctx_->Release();
+        ctx_ = nullptr;
+    }
+}
+
+std::vector<EncoderInfo> Recorder::probe_encoders() {
+    struct Cand {
+        const char *name;
+        const char *label;
+        bool hw;
+        bool hevc;
+    };
+    static const Cand kCands[] = {
+        {"h264_nvenc", "NVIDIA NVENC (H.264)", true, false},
+        {"h264_qsv", "Intel Quick Sync (H.264)", true, false},
+        {"h264_amf", "AMD AMF (H.264)", true, false},
+        {"libx264", "CPU x264 (H.264)", false, false},
+        {"hevc_nvenc", "NVIDIA NVENC (HEVC)", true, true},
+        {"hevc_qsv", "Intel Quick Sync (HEVC)", true, true},
+        {"hevc_amf", "AMD AMF (HEVC)", true, true},
+        {"libx265", "CPU x265 (HEVC)", false, true},
+    };
+    std::vector<EncoderInfo> out;
+    for (const auto &c : kCands) {
+        EncoderInfo info;
+        info.name = c.name;
+        info.label = c.label;
+        info.hardware = c.hw;
+        info.hevc = c.hevc;
+        const AVCodec *codec = avcodec_find_encoder_by_name(c.name);
+        if (codec) {
+            if (!c.hw) {
+                info.available = true;
+            } else {
+                // Lightweight open probe on a small 256x256 NV12 surface to verify actual GPU driver support.
+                AVCodecContext *ctx = avcodec_alloc_context3(codec);
+                if (ctx) {
+                    ctx->width = 256;
+                    ctx->height = 256;
+                    ctx->pix_fmt = AV_PIX_FMT_NV12;
+                    ctx->time_base = AVRational{1, 30};
+                    ctx->framerate = AVRational{30, 1};
+                    ctx->bit_rate = 1000000;
+                    if (avcodec_open2(ctx, codec, nullptr) >= 0) {
+                        info.available = true;
+                    }
+                    avcodec_free_context(&ctx);
+                }
+            }
+        }
+        out.push_back(std::move(info));
+    }
+    return out;
+}
+
+void Recorder::set_config(const RecordConfig &cfg) {
+    std::lock_guard<std::mutex> lock(info_mu_);
+    cfg_ = cfg;
+}
+
+RecordConfig Recorder::config() const {
+    std::lock_guard<std::mutex> lock(info_mu_);
+    return cfg_;
+}
+
+RecordStats Recorder::stats() const {
+    RecordStats st;
+    st.active = active_.load();
+    st.paused = paused();
+    st.seconds = seconds();
+    st.bytes_written = bytes_written_.load();
+    if (st.seconds > 0.5) {
+        st.bitrate_kbps = (double) st.bytes_written * 8.0 / 1000.0 / st.seconds;
+    }
+    {
+        std::lock_guard<std::mutex> lock(q_mu_);
+        st.frames_dropped = dropped_;
+    }
+    st.encoder = encoder_name();
+    return st;
 }
 
 bool Recorder::start(const std::wstring &path) {
@@ -212,6 +351,7 @@ bool Recorder::start(const std::wstring &path) {
         paused_total_ = 0;
     }
     dropped_ = 0;
+    bytes_written_ = 0;
     run_ = true;
     active_ = true;
     thread_ = std::thread([this] { writer_loop(); });
@@ -414,7 +554,18 @@ void Recorder::on_canvas(ID3D11Device *device, ID3D11DeviceContext *ctx, ID3D11T
     // Queued on the GPU now, read back on the writer thread once it has landed.
     ctx->CopyResource(it.staging, y);
     ctx->CopyResource(it.staging_uv, uv);
-    ctx_ = ctx;
+    {
+        std::lock_guard<std::mutex> plock(pool_mu_);
+        if (ctx_ != ctx) {
+            if (ctx_) {
+                ctx_->Release();
+            }
+            ctx_ = ctx;
+            if (ctx_) {
+                ctx_->AddRef();
+            }
+        }
+    }
     int64_t expect = INT64_MIN;
     if (base_us_.compare_exchange_strong(expect, local_time_us)) {
         base_local_us_ = local_time_us;
@@ -497,6 +648,32 @@ void Recorder::on_mic_pcm(const float *pcm, int frames, int64_t local_time_us) {
     for (size_t i = 0; i < it.fpcm.size(); ++i) {
         it.fpcm[i] = pcm[i] * gain;
     }
+    if (mixer_) {
+        mixer_->process_channel(MixerChannelId::Mic, it.fpcm.data(), frames);
+    }
+    {
+        std::lock_guard<std::mutex> lock(q_mu_);
+        if (!run_ || q_.size() > 512) {
+            return;
+        }
+        q_.push_back(std::move(it));
+    }
+    q_cv_.notify_one();
+}
+
+void Recorder::on_extra_pcm(const float *pcm, int frames, int64_t local_time_us) {
+    if (!active_.load() || !pcm || frames <= 0) {
+        return;
+    }
+    if (base_us_.load() == INT64_MIN) {
+        return;
+    }
+    Item it;
+    it.extra_audio = true;
+    if (!to_clip(local_time_us, &it.pts_us)) {
+        return;
+    }
+    it.fpcm.assign(pcm, pcm + (size_t) frames * kAudioChannels);
     {
         std::lock_guard<std::mutex> lock(q_mu_);
         if (!run_ || q_.size() > 512) {
@@ -591,7 +768,7 @@ bool Recorder::handle_video(Item &it) {
     if (!out_ || out_->w != it.w || out_->h != it.h) {
         std::vector<float> carry;
         int64_t carry_at = 0;
-        int64_t carry_next[2] = {INT64_MIN, INT64_MIN};
+        int64_t carry_next[3] = {INT64_MIN, INT64_MIN, INT64_MIN};
         if (out_) {
             // The phone rotated: finish this file and carry on in the next one. Audio already mixed past the
             // cut belongs to the new file, so move it across rather than leave it trailing in the old one.
@@ -599,7 +776,7 @@ bool Recorder::handle_video(Item &it) {
             pump_mix(true, cut);
             carry_at = (std::max)(out_->mix_pos - cut, (int64_t) 0);
             carry.swap(out_->mix);
-            for (int s = 0; s < 2; ++s) {
+            for (int s = 0; s < 3; ++s) {
                 carry_next[s] = out_->src_next[s] == INT64_MIN ? INT64_MIN : out_->src_next[s] - cut;
             }
             close_output();
@@ -620,8 +797,9 @@ bool Recorder::handle_video(Item &it) {
         if (!carry.empty()) {
             out_->mix.assign((size_t) carry_at * kAudioChannels, 0.0f);
             out_->mix.insert(out_->mix.end(), carry.begin(), carry.end());
-            out_->src_next[0] = carry_next[0];
-            out_->src_next[1] = carry_next[1];
+            for (int s = 0; s < 3; ++s) {
+                out_->src_next[s] = carry_next[s];
+            }
         }
     }
     Out &o = *out_;
@@ -754,7 +932,7 @@ int64_t Recorder::watermark() const {
     const Out &o = *out_;
     int64_t now = clip_us();
     int64_t wm = (now - o.part_base_us - kMixLatencyUs) * kAudioRate / 1000000;
-    for (int s = 0; s < 2; ++s) {
+    for (int s = 0; s < 3; ++s) {
         if (o.src_last_local[s] && now - o.src_last_local[s] < kSourceIdleUs && o.src_next[s] != INT64_MIN) {
             wm = (std::min)(wm, o.src_next[s]);
         }
@@ -767,10 +945,10 @@ void Recorder::handle_audio(Item &it) {
     if (!o.aenc) {
         return;
     }
-    if (it.mic) {
+    if (it.mic || it.extra_audio) {
         int frames = (int) (it.fpcm.size() / kAudioChannels);
         int64_t at = (it.pts_us - o.part_base_us) * kAudioRate / 1000000;
-        mix_in(1, it.fpcm.data(), frames, at, true);
+        mix_in(it.mic ? 1 : 2, it.fpcm.data(), frames, at, true);
         return;
     }
     if (!o.swr || o.swr_rate != it.rate || o.swr_ch != it.channels) {
@@ -821,7 +999,7 @@ void Recorder::pump_mix(bool flush, int64_t limit) {
     }
     while (o.mix_pos + fs <= end) {
         AVFrame *f = av_frame_alloc();
-        f->format = AV_SAMPLE_FMT_FLTP;
+        f->format = o.aenc->sample_fmt;
         f->sample_rate = kAudioRate;
         av_channel_layout_default(&f->ch_layout, kAudioChannels);
         f->nb_samples = fs;
@@ -830,13 +1008,25 @@ void Recorder::pump_mix(bool flush, int64_t limit) {
             return;
         }
         size_t have = (std::min)(o.mix.size() / kAudioChannels, (size_t) fs);
-        auto *l = (float *) f->data[0];
-        auto *r = (float *) f->data[1];
-        for (size_t i = 0; i < (size_t) fs; ++i) {
-            float a = i < have ? o.mix[i * 2] : 0.0f;
-            float b = i < have ? o.mix[i * 2 + 1] : 0.0f;
-            l[i] = a > 1.0f ? 1.0f : (a < -1.0f ? -1.0f : a);
-            r[i] = b > 1.0f ? 1.0f : (b < -1.0f ? -1.0f : b);
+        if (o.aenc->sample_fmt == AV_SAMPLE_FMT_S16) {
+            auto *dst = (int16_t *) f->data[0];
+            for (size_t i = 0; i < (size_t) fs; ++i) {
+                float a = i < have ? o.mix[i * 2] : 0.0f;
+                float b = i < have ? o.mix[i * 2 + 1] : 0.0f;
+                a = std::clamp(a, -1.0f, 1.0f);
+                b = std::clamp(b, -1.0f, 1.0f);
+                dst[i * 2] = (int16_t) (a * 32767.0f);
+                dst[i * 2 + 1] = (int16_t) (b * 32767.0f);
+            }
+        } else {
+            auto *l = (float *) f->data[0];
+            auto *r = (float *) f->data[1];
+            for (size_t i = 0; i < (size_t) fs; ++i) {
+                float a = i < have ? o.mix[i * 2] : 0.0f;
+                float b = i < have ? o.mix[i * 2 + 1] : 0.0f;
+                l[i] = a > 1.0f ? 1.0f : (a < -1.0f ? -1.0f : a);
+                r[i] = b > 1.0f ? 1.0f : (b < -1.0f ? -1.0f : b);
+            }
         }
         o.mix.erase(o.mix.begin(), o.mix.begin() + (ptrdiff_t) (have * kAudioChannels));
         f->pts = o.mix_pos;
@@ -870,22 +1060,70 @@ bool Recorder::write_packets(void *codec_ctx, void *stream, bool flush) {
         }
         av_packet_rescale_ts(o.pkt, enc->time_base, st->time_base);
         o.pkt->stream_index = st->index;
+        int pkt_sz = o.pkt->size > 0 ? o.pkt->size : 0;
         err = av_interleaved_write_frame(o.fmt, o.pkt);
         if (err < 0) {
             set_error("could not write to the file (disk full?): " + av_error(err));
             return false;
         }
+        uint64_t total = bytes_written_.fetch_add((uint64_t) pkt_sz) + (uint64_t) pkt_sz;
+        double secs = seconds();
+        double kbps = secs > 0.5 ? (double) total * 8.0 / 1000.0 / secs : 0.0;
+        Diagnostics::instance().record_recorder_state(true, paused(), secs, kbps, total, dropped_, encoder_name());
     }
 }
 
 bool Recorder::open_video_encoder(int w, int h) {
     Out &o = *out_;
-    int64_t bitrate = (int64_t) w * h * 60 / 8; // ~0.125 bits per pixel at 60 fps
-    bitrate = (std::max)((int64_t) 8000000, (std::min)(bitrate, (int64_t) 60000000));
+    RecordConfig cfg = config();
+    int fps = cfg.fps <= 30 ? 30 : 60;
+    int64_t base_br = (int64_t) w * h * fps / 8;
+    double q_scale = 1.0;
+    switch (cfg.quality) {
+    case RecordConfig::Low:
+        q_scale = 0.45;
+        break;
+    case RecordConfig::Standard:
+        q_scale = 0.72;
+        break;
+    case RecordConfig::High:
+        q_scale = 1.0;
+        break;
+    case RecordConfig::VeryHigh:
+        q_scale = 1.45;
+        break;
+    case RecordConfig::Custom:
+        if (cfg.custom_bitrate_kbps > 0) {
+            base_br = (int64_t) cfg.custom_bitrate_kbps * 1000;
+            q_scale = 1.0;
+        }
+        break;
+    }
+    int64_t bitrate = (int64_t) ((double) base_br * q_scale);
+    if (cfg.video_codec == RecordConfig::Hevc) {
+        bitrate = (int64_t) ((double) bitrate * 0.75);
+    }
+    bitrate = (std::max)((int64_t) 2500000, (std::min)(bitrate, (int64_t) 80000000));
 
-    // Hardware first: they cost almost nothing on a modern GPU. libx264 is the always-there fallback.
-    const char *names[] = {"h264_nvenc", "h264_qsv", "h264_amf", "libx264"};
-    for (const char *name : names) {
+    std::vector<std::string> names;
+    if (!cfg.preferred_encoder.empty() && cfg.preferred_encoder != "auto") {
+        names.push_back(cfg.preferred_encoder);
+    }
+    if (cfg.video_codec == RecordConfig::Hevc) {
+        for (const char *n : {"hevc_nvenc", "hevc_qsv", "hevc_amf", "libx265"}) {
+            if (std::find(names.begin(), names.end(), n) == names.end()) {
+                names.emplace_back(n);
+            }
+        }
+    }
+    for (const char *n : {"h264_nvenc", "h264_qsv", "h264_amf", "libx264"}) {
+        if (std::find(names.begin(), names.end(), n) == names.end()) {
+            names.emplace_back(n);
+        }
+    }
+
+    for (const std::string &name_s : names) {
+        const char *name = name_s.c_str();
         const AVCodec *codec = avcodec_find_encoder_by_name(name);
         if (!codec) {
             continue;
@@ -895,8 +1133,8 @@ bool Recorder::open_video_encoder(int w, int h) {
         c->height = h;
         c->pix_fmt = AV_PIX_FMT_NV12;
         c->time_base = AVRational{1, kVideoTimebase};
-        c->framerate = AVRational{60, 1};
-        c->gop_size = 60 * kGopSeconds;
+        c->framerate = AVRational{fps, 1};
+        c->gop_size = fps * kGopSeconds;
         c->max_b_frames = 0;
         c->bit_rate = bitrate;
         c->rc_max_rate = bitrate * 3 / 2;
@@ -909,29 +1147,29 @@ bool Recorder::open_video_encoder(int w, int h) {
             c->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
         }
         AVDictionary *opts = nullptr;
-        if (strcmp(name, "h264_nvenc") == 0) {
-            // Above 1440p the slower preset and adaptive quantisation could not keep up with 60 fps on mid-range
-            // cards (the log showed "encoder behind" and skipped frames on 4K canvases); p4 without AQ holds 4K60
-            // with little visible difference at this bitrate.
+        if (strcmp(name, "h264_nvenc") == 0 || strcmp(name, "hevc_nvenc") == 0) {
             const bool big = (int64_t) w * h > 2560 * 1440;
             av_dict_set(&opts, "preset", big ? "p4" : "p5", 0);
             av_dict_set(&opts, "tune", "hq", 0);
             av_dict_set(&opts, "rc", "vbr", 0);
-            av_dict_set(&opts, "cq", "19", 0);
-            av_dict_set(&opts, "profile", "high", 0);
+            av_dict_set(&opts, "cq", cfg.quality == RecordConfig::VeryHigh ? "16" : "19", 0);
+            if (strcmp(name, "h264_nvenc") == 0) {
+                av_dict_set(&opts, "profile", "high", 0);
+            }
             if (!big) {
                 av_dict_set(&opts, "spatial-aq", "1", 0);
             }
-        } else if (strcmp(name, "h264_qsv") == 0) {
+        } else if (strcmp(name, "h264_qsv") == 0 || strcmp(name, "hevc_qsv") == 0) {
             av_dict_set(&opts, "preset", "medium", 0);
-            av_dict_set(&opts, "profile", "high", 0);
-        } else if (strcmp(name, "h264_amf") == 0) {
+        } else if (strcmp(name, "h264_amf") == 0 || strcmp(name, "hevc_amf") == 0) {
             av_dict_set(&opts, "quality", "quality", 0);
             av_dict_set(&opts, "rc", "vbr_peak", 0);
-            av_dict_set(&opts, "profile", "high", 0);
+        } else if (strcmp(name, "libx265") == 0) {
+            av_dict_set(&opts, "preset", "veryfast", 0);
+            av_dict_set(&opts, "crf", "22", 0);
         } else {
             av_dict_set(&opts, "preset", "veryfast", 0);
-            av_dict_set(&opts, "crf", "20", 0);
+            av_dict_set(&opts, "crf", cfg.quality == RecordConfig::VeryHigh ? "17" : "20", 0);
             av_dict_set(&opts, "profile", "high", 0);
         }
         int err = avcodec_open2(c, codec, &opts);
@@ -946,24 +1184,28 @@ bool Recorder::open_video_encoder(int w, int h) {
             std::lock_guard<std::mutex> lock(info_mu_);
             encoder_ = name;
         }
-        rlog("video %dx%d with %s at %lld kbps", w, h, name, (long long) (bitrate / 1000));
+        rlog("video %dx%d@%dfps with %s at %lld kbps", w, h, fps, name, (long long) (bitrate / 1000));
         return true;
     }
-    set_error("no H.264 encoder could be opened");
+    set_error("no compatible video encoder could be opened");
     return false;
 }
 
 bool Recorder::open_audio_encoder() {
     Out &o = *out_;
-    const AVCodec *codec = avcodec_find_encoder(AV_CODEC_ID_AAC);
+    RecordConfig cfg = config();
+    bool use_pcm = (cfg.audio_codec == RecordConfig::Pcm && o.is_mkv);
+    const AVCodec *codec = avcodec_find_encoder(use_pcm ? AV_CODEC_ID_PCM_S16LE : AV_CODEC_ID_AAC);
     if (!codec) {
         return false;
     }
     AVCodecContext *c = avcodec_alloc_context3(codec);
-    c->sample_fmt = AV_SAMPLE_FMT_FLTP;
+    c->sample_fmt = use_pcm ? AV_SAMPLE_FMT_S16 : AV_SAMPLE_FMT_FLTP;
     c->sample_rate = kAudioRate;
     av_channel_layout_default(&c->ch_layout, kAudioChannels);
-    c->bit_rate = 192000;
+    if (!use_pcm) {
+        c->bit_rate = std::clamp(cfg.audio_bitrate_kbps, 96, 320) * 1000;
+    }
     c->time_base = AVRational{1, kAudioRate};
     if (o.fmt->oformat->flags & AVFMT_GLOBALHEADER) {
         c->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
@@ -979,13 +1221,24 @@ bool Recorder::open_audio_encoder() {
 bool Recorder::open_output(int w, int h) {
     out_ = new Out();
     Out &o = *out_;
+    RecordConfig cfg = config();
     o.w = w;
     o.h = h;
     o.final_path = path();
-    o.part_path = o.final_path + L".part";
+    o.is_mkv = (cfg.container == RecordConfig::Mkv) ||
+               (o.final_path.size() >= 4 &&
+                _wcsicmp(o.final_path.c_str() + o.final_path.size() - 4, L".mkv") == 0);
+    if (o.is_mkv && o.final_path.size() >= 4 &&
+        _wcsicmp(o.final_path.c_str() + o.final_path.size() - 4, L".mp4") == 0) {
+        o.final_path = o.final_path.substr(0, o.final_path.size() - 4) + L".mkv";
+        std::lock_guard<std::mutex> lock(info_mu_);
+        cur_path_ = o.final_path;
+    }
+    o.part_path = o.is_mkv ? o.final_path : (o.final_path + L".part");
     std::string file = utf8(o.part_path);
-    if (avformat_alloc_output_context2(&o.fmt, nullptr, "mp4", file.c_str()) < 0 || !o.fmt) {
-        set_error("could not create the MP4 muxer");
+    const char *fmt_name = o.is_mkv ? "matroska" : "mp4";
+    if (avformat_alloc_output_context2(&o.fmt, nullptr, fmt_name, file.c_str()) < 0 || !o.fmt) {
+        set_error(std::string("could not create the ") + fmt_name + " muxer");
         return false;
     }
     if (!open_video_encoder(w, h)) {
@@ -999,7 +1252,7 @@ bool Recorder::open_output(int w, int h) {
         avcodec_parameters_from_context(o.ast->codecpar, o.aenc);
         o.ast->time_base = o.aenc->time_base;
     } else {
-        rlog("AAC encoder unavailable; recording video only");
+        rlog("audio encoder unavailable; recording video only");
     }
     int err = avio_open(&o.fmt->pb, file.c_str(), AVIO_FLAG_WRITE);
     if (err < 0) {
@@ -1007,13 +1260,13 @@ bool Recorder::open_output(int w, int h) {
         return false;
     }
     AVDictionary *opts = nullptr;
-    // Fragmented while recording: every keyframe closes a fragment, so a crash or power cut loses at most
-    // two seconds. Windows' own players can't open fragmented MP4, so close_output() remuxes it afterwards.
-    av_dict_set(&opts, "movflags", "+frag_keyframe+empty_moov+default_base_moof", 0);
+    if (!o.is_mkv) {
+        av_dict_set(&opts, "movflags", "+frag_keyframe+empty_moov+default_base_moof", 0);
+    }
     err = avformat_write_header(o.fmt, &opts);
     av_dict_free(&opts);
     if (err < 0) {
-        set_error("could not start the MP4 file: " + av_error(err));
+        set_error("could not start the output file: " + av_error(err));
         return false;
     }
     o.header_written = true;
@@ -1040,13 +1293,14 @@ void Recorder::close_output() {
     if (o.fmt && o.fmt->pb) {
         avio_closep(&o.fmt->pb);
     }
-    if (o.header_written) {
-        // Off the writer thread, so stopping (and the UI waiting on it) doesn't sit through a multi-GB copy.
+    if (o.header_written && !o.is_mkv) {
         if (remux_.joinable()) {
             remux_.join();
         }
         remux_ = std::thread(finalize_clip, o.part_path, o.final_path);
     }
+    Diagnostics::instance().record_recorder_state(false, false, seconds(), 0.0, bytes_written_.load(), dropped_,
+                                                  encoder_name());
     avformat_free_context(o.fmt);
     avcodec_free_context(&o.venc);
     avcodec_free_context(&o.aenc);

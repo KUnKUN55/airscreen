@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(AirScreen VERSION 1.3.5 LANGUAGES C CXX)
+project(AirScreen VERSION 2.0.0 LANGUAGES C CXX)
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -111,9 +111,9 @@ target_link_libraries(airplay PUBLIC
     bcrypt
 )
 if (MSVC)
-    target_compile_options(airplay PRIVATE /wd4244 /wd4267 /wd4018 /wd4996 /FI"${COMPAT_DIR}/airscreen_types.h")
-    target_compile_options(plist PRIVATE /wd4244 /wd4267 /wd4996 /wd4018 /FI"${COMPAT_DIR}/airscreen_types.h")
-    target_compile_options(dnssd PRIVATE /wd4244 /wd4267 /FI"${COMPAT_DIR}/airscreen_types.h")
+    target_compile_options(airplay PRIVATE /wd4244 /wd4267 /wd4018 /wd4996 "/FI${COMPAT_DIR}/airscreen_types.h")
+    target_compile_options(plist PRIVATE /wd4244 /wd4267 /wd4996 /wd4018 "/FI${COMPAT_DIR}/airscreen_types.h")
+    target_compile_options(dnssd PRIVATE /wd4244 /wd4267 "/FI${COMPAT_DIR}/airscreen_types.h")
 endif()
 
 if (MSVC)
@@ -128,8 +128,16 @@ add_executable(AirScreen WIN32
     src/receiver.cpp
     src/video.cpp
     src/audio.cpp
+    src/audio_mixer.cpp
+    src/loopback.cpp
     src/recorder.cpp
+    src/streamer.cpp
+    src/annotation.cpp
     src/mic.cpp
+    src/diagnostics.cpp
+    src/network_monitor.cpp
+    src/usb_transport.cpp
+    src/device_manager.cpp
     src/studio.cpp
     src/scene.cpp
     src/capture.cpp
@@ -138,6 +146,8 @@ add_executable(AirScreen WIN32
     src/editor.cpp
     src/dialogs.cpp
     src/laser.cpp
+    src/pointer_tools.cpp
+    src/classroom.cpp
     src/settings.cpp
     src/ui.cpp
     src/update.cpp
@@ -176,13 +186,18 @@ target_link_libraries(AirScreen PRIVATE
     avrt
     windowsapp
     uxtheme
+    setupapi
+    wintrust
+    crypt32
 )
 if (MSVC)
     set_source_files_properties(
-        src/main.cpp src/receiver.cpp src/video.cpp src/audio.cpp src/recorder.cpp src/mic.cpp src/studio.cpp src/settings.cpp
+        src/main.cpp src/receiver.cpp src/video.cpp src/audio.cpp src/audio_mixer.cpp src/loopback.cpp
+        src/recorder.cpp src/streamer.cpp src/mic.cpp src/diagnostics.cpp src/network_monitor.cpp src/usb_transport.cpp
+        src/device_manager.cpp src/studio.cpp src/settings.cpp
         PROPERTIES COMPILE_OPTIONS "/utf-8;/W3;/wd4996;/FI${COMPAT_DIR}/airscreen_types.h")
     set_source_files_properties(src/ui.cpp src/scene.cpp src/teach.cpp src/control.cpp src/editor.cpp src/dialogs.cpp
-        src/laser.cpp PROPERTIES COMPILE_OPTIONS "/utf-8;/W3")
+        src/laser.cpp src/annotation.cpp src/pointer_tools.cpp src/classroom.cpp src/update.cpp PROPERTIES COMPILE_OPTIONS "/utf-8;/W3")
     # Windows.Graphics.Capture through C++/WinRT. C++20 so it uses <coroutine>:
     # newer MSVC rejects the experimental coroutine header C++/WinRT picks under C++17.
     set_source_files_properties(src/capture.cpp PROPERTIES COMPILE_OPTIONS "/utf-8;/W3;/bigobj;/std:c++20")
@@ -213,4 +228,50 @@ endif()
 install(TARGETS AirScreen RUNTIME DESTINATION .)
 if (FFMPEG_BIN_DIR)
     install(DIRECTORY "${FFMPEG_BIN_DIR}/" DESTINATION . FILES_MATCHING PATTERN "*.dll")
+endif()
+
+# --- Automated test suite (CTest) ---
+option(AIRSCREEN_BUILD_TESTS "Build automated unit & integration tests" ON)
+if (AIRSCREEN_BUILD_TESTS)
+    enable_testing()
+    add_executable(airscreen_tests
+        tests/airscreen_tests.cpp
+        src/audio_mixer.cpp
+        src/device_manager.cpp
+        src/diagnostics.cpp
+        src/network_monitor.cpp
+        src/recorder.cpp
+        src/mic.cpp
+        src/scene.cpp
+        src/settings.cpp
+        src/streamer.cpp
+        src/update.cpp
+        src/usb_transport.cpp
+    )
+    target_include_directories(airscreen_tests PRIVATE src src/app "${UXPLAY_DIR}/lib" "${COMPAT_DIR}")
+    target_compile_definitions(airscreen_tests PRIVATE AIRSCREEN_VERSION="${AIRSCREEN_APP_VERSION}" UNICODE _UNICODE)
+    target_link_libraries(airscreen_tests PRIVATE
+        plist
+        FFmpeg::FFmpeg
+        d3d11
+        ole32
+        oleaut32
+        uuid
+        winmm
+        shell32
+        user32
+        advapi32
+        avrt
+        ws2_32
+        iphlpapi
+        setupapi
+        winhttp
+        bcrypt
+        wintrust
+        crypt32
+    )
+    if (MSVC)
+        target_compile_options(airscreen_tests PRIVATE /utf-8 /W3 /wd4996)
+    endif()
+    add_test(NAME airscreen_core_tests COMMAND airscreen_tests WORKING_DIRECTORY "$<TARGET_FILE_DIR:AirScreen>")
 endif()

@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <functional>
 #include <mutex>
+#include <string>
 #include <vector>
 #include <atomic>
 
@@ -20,6 +21,12 @@ public:
     void stop();
     void flush();
     void set_volume(float linear); // 0..1
+    void set_mute(bool mute) { muted_.store(mute); }
+    bool muted() const { return muted_.load(); }
+    void set_output_device(const std::wstring &device_id);
+    // Adaptive jitter buffer depth (ms) driven by NetworkAdaptationManager.
+    void set_buffer_policy(int target_ms, int max_ms);
+
     void submit(const uint8_t *data, int len, uint64_t ntp_ns);
     void set_pcm_tap(PcmTap tap);
     bool is_running() const { return running_.load(); }
@@ -55,6 +62,8 @@ private:
     int out_bits_ = 16;
     bool out_float_ = false;
     std::atomic<bool> wasapi_ok_{false};
+    std::wstring out_device_id_; // guarded by life_mu_
+    std::string out_device_name_;
 
     std::mutex life_mu_;
     std::mutex mu_;
@@ -66,7 +75,10 @@ private:
     bool buffering_ = true; // refilling cushion before playing; guarded by mu_
     unsigned rebuffers_ = 0;
     size_t dropped_ = 0;
+    std::atomic<int> target_ms_{80};
+    std::atomic<int> max_ms_{250};
     std::atomic<float> volume_{1.0f};
+    std::atomic<bool> muted_{false};
     std::atomic<bool> running_{false};
     unsigned char codec_type_ = 0;
     bool pcm_passthrough_ = false;

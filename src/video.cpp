@@ -78,6 +78,15 @@ float4 main(float4 pos : SV_POSITION, float2 uv : TEXCOORD) : SV_TARGET {
 }
 )";
 
+const char *kPsBilinear = R"(
+Texture2D tex : register(t0);
+SamplerState samp : register(s0);
+cbuffer ScaleCB : register(b2) { float2 tex_size; float lod; float pad; };
+float4 main(float4 pos : SV_POSITION, float2 uv : TEXCOORD) : SV_TARGET {
+    return float4(saturate(tex.SampleLevel(samp, uv, lod).rgb), 1);
+}
+)";
+
 // Catmull-Rom bicubic in 9 bilinear taps, read from the mip level nearest above the output size: sharper than
 // bilinear when enlarging, and with the mip chain no aliasing when shrinking.
 const char *kPsScale = R"(
@@ -206,6 +215,7 @@ void VideoPipeline::start_worker() {
 void VideoPipeline::shutdown() {
     capture_.stop(); // before taking mu_: a frame being handed over holds the capture's lock and wants mu_
     stop_worker();
+    std::lock_guard<std::mutex> dlock(dec_mu_);
     std::lock_guard<std::mutex> lock(mu_);
     decode_close();
     studio_.shutdown();
@@ -229,6 +239,7 @@ void VideoPipeline::shutdown() {
     release(rgba_);
     rgba_w_ = rgba_h_ = 0;
     release(ps_scale_);
+    release(ps_bilinear_);
     release(unit_cbuf_);
     release(scale_cbuf_);
     if (srv_y_) {
@@ -323,7 +334,7 @@ void VideoPipeline::flush() {
         std::lock_guard<std::mutex> qlock(q_mu_);
         q_.clear();
     }
-    std::lock_guard<std::mutex> lock(mu_);
+    std::lock_guard<std::mutex> dlock(dec_mu_);
     if (av_codec_) {
         avcodec_flush_buffers((AVCodecContext *) av_codec_);
     }
@@ -356,6 +367,11 @@ void VideoPipeline::set_cover(bool cover) {
 void VideoPipeline::set_recorder(Recorder *rec) {
     std::lock_guard<std::mutex> lock(mu_);
     recorder_ = rec;
+}
+
+void VideoPipeline::set_canvas_sink(CanvasSink sink) {
+    std::lock_guard<std::mutex> lock(mu_);
+    canvas_sink_ = std::move(sink);
 }
 
 void VideoPipeline::request_render() {
@@ -393,14 +409,14 @@ void VideoPipeline::prepare(const Scene &scene, bool preview) {
     }
 }
 
-void VideoPipeline::set_scene(const Scene &scene, double fade_s) {
+void VideoPipeline::set_scene(const Scene &scene, double fade_s, TransitionKind kind) {
     prepare(scene, false);
     {
         std::lock_guard<std::mutex> lock(mu_);
         if (!device_) {
             return;
         }
-        studio_.set_scene(scene, (double) now_us() / 1e6, fade_s);
+        studio_.set_scene(scene, (double) now_us() / 1e6, fade_s, kind);
     }
     request_render();
 }
@@ -776,12 +792,100 @@ bool VideoPipeline::create_device() {
                                levels, 3, D3D11_SDK_VERSION, &device_, &got, &ctx_);
     }
     if (FAILED(hr)) {
+        Diagnostics::instance().log(ErrorSeverity::Warning, "video",
+                                    "Hardware D3D11 device unavailable; falling back to WARP software renderer",
+                                    "Graphics hardware acceleration unavailable; using software rendering.");
+        hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                               levels, 3, D3D11_SDK_VERSION, &device_, &got, &ctx_);
+    }
+    if (FAILED(hr)) {
+        Diagnostics::instance().log(ErrorSeverity::Critical, "video", "D3D11CreateDevice failed (hardware + WARP)",
+                                    "Could not initialize Direct3D 11 graphics.");
         return false;
     }
     ComPtr<ID3D11Multithread> mt;
     if (SUCCEEDED(device_->QueryInterface(IID_PPV_ARGS(&mt)))) {
         mt->SetMultithreadProtected(TRUE);
     }
+    ComPtr<IDXGIDevice> dxgi_dev;
+    if (SUCCEEDED(device_->QueryInterface(IID_PPV_ARGS(&dxgi_dev)))) {
+        ComPtr<IDXGIAdapter> adapter;
+        if (SUCCEEDED(dxgi_dev->GetAdapter(&adapter))) {
+            DXGI_ADAPTER_DESC ad = {};
+            if (SUCCEEDED(adapter->GetDesc(&ad))) {
+                char name[256] = {};
+                WideCharToMultiByte(CP_UTF8, 0, ad.Description, -1, name, sizeof(name), nullptr, nullptr);
+                Diagnostics::instance().set_gpu_adapter(name);
+                Diagnostics::instance().log(ErrorSeverity::Info, "video", std::string("D3D11 adapter: ") + name);
+            }
+        }
+    }
+    return true;
+}
+
+bool VideoPipeline::recover_device_locked() {
+    if (!hwnd_) {
+        return false;
+    }
+    HRESULT reason = device_ ? device_->GetDeviceRemovedReason() : DXGI_ERROR_DEVICE_REMOVED;
+    char msg[128];
+    snprintf(msg, sizeof(msg), "Recovering from DXGI device lost (reason 0x%08lX)", (unsigned long) reason);
+    Diagnostics::instance().log(ErrorSeverity::Recoverable, "video", msg,
+                                "Graphics driver reset detected — recovering video output automatically.");
+
+    int cw = studio_.canvas_w() > 0 ? studio_.canvas_w() : 2560;
+    int ch = studio_.canvas_h() > 0 ? studio_.canvas_h() : 1440;
+    Scene live = studio_.scene();
+    HWND prev_hwnd = preview_hwnd_;
+
+    studio_.shutdown();
+    release(comp_srv_);
+    release(comp_);
+    comp_w_ = comp_h_ = 0;
+    release_laser_targets();
+    release(preview_rtv_);
+    release(preview_sc_);
+    release(staging_);
+    staging_w_ = staging_h_ = 0;
+    release(rgba_srv_);
+    release(rgba_rtv_);
+    release(rgba_);
+    rgba_w_ = rgba_h_ = 0;
+    release(ps_scale_);
+    release(ps_bilinear_);
+    release(unit_cbuf_);
+    release(scale_cbuf_);
+    release(srv_y_);
+    release(srv_uv_);
+    release(nv12_);
+    tex_w_ = tex_h_ = 0;
+    release(cbuf_);
+    release(color_cbuf_);
+    release(raster_);
+    release(sampler_);
+    release(vb_);
+    release(layout_);
+    release(vs_);
+    release(ps_);
+    release(rtv_);
+    release(swapchain_);
+    release(ctx_);
+    release(device_);
+
+    if (!create_device() || !create_swapchain(hwnd_, true, &swapchain_, &rtv_) || !create_pipeline() ||
+        !studio_.init(device_, ctx_) || !studio_.set_canvas_size(cw, ch)) {
+        Diagnostics::instance().log(ErrorSeverity::Critical, "video", "GPU device recovery failed",
+                                    "Could not recover graphics device after driver reset.");
+        return false;
+    }
+    studio_.set_scene(live, (double) now_us() / 1e6, 0.0);
+    if (prev_hwnd && IsWindow(prev_hwnd)) {
+        if (create_swapchain(prev_hwnd, false, &preview_sc_, &preview_rtv_)) {
+            studio_.set_preview_size(1280, 720);
+            preview_dirty_ = true;
+        }
+    }
+    Diagnostics::instance().log(ErrorSeverity::Info, "video", "GPU device recovery succeeded");
     return true;
 }
 
@@ -902,12 +1006,16 @@ bool VideoPipeline::create_pipeline() {
     device_->CreateBuffer(&unitd, &unitsrd, &unit_cbuf_);
 
     // The bicubic pass is a quality upgrade; without it frames go straight from NV12 to the screen.
-    ComPtr<ID3DBlob> scaleb;
+    ComPtr<ID3DBlob> scaleb, bilb;
     if (SUCCEEDED(D3DCompile(kPsScale, strlen(kPsScale), "ps_scale", nullptr, nullptr, "main", "ps_4_0",
                              D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &scaleb, &err))) {
         device_->CreatePixelShader(scaleb->GetBufferPointer(), scaleb->GetBufferSize(), nullptr, &ps_scale_);
     } else {
         append_log("bicubic shader unavailable; using bilinear scaling");
+    }
+    if (SUCCEEDED(D3DCompile(kPsBilinear, strlen(kPsBilinear), "ps_bilinear", nullptr, nullptr, "main", "ps_4_0",
+                             D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &bilb, &err))) {
+        device_->CreatePixelShader(bilb->GetBufferPointer(), bilb->GetBufferSize(), nullptr, &ps_bilinear_);
     }
 
     D3D11_SAMPLER_DESC sd = {};
@@ -1112,19 +1220,20 @@ void VideoPipeline::submit(const uint8_t *data, int len, uint64_t ntp_ns, bool h
         q_.push_back(std::move(pkt));
     }
     if (overflow) {
-        append_log("video backlog overflow; dropped queued packets");
+        Diagnostics::instance().record_video_drop(kMaxQueued);
+        Diagnostics::instance().log(ErrorSeverity::Recoverable, "video", "video backlog overflow; dropped queued packets");
     }
     q_cv_.notify_one();
 }
 
 void VideoPipeline::pace(const EncodedPacket &pkt) {
-    if (!smooth_.load() || !pkt.remote_clock) {
+    const int64_t cushion_us = video_cushion_us_.load();
+    if (!smooth_.load() || !pkt.remote_clock || cushion_us <= 0) {
         offset_valid_ = false;
         return;
     }
     // Map the sender clock onto ours using the least-delayed packet seen: that one met no queueing on the
-    // network, so offset + a fixed cushion is when every frame can be shown on an even beat.
-    constexpr int64_t kCushionUs = 60000;
+    // network, so offset + an adaptive cushion is when every frame can be shown on an even beat.
     constexpr int64_t kDecodeBudgetUs = 3000;
     int64_t d = pkt.arrival_us - pkt.pts_us;
     if (!offset_valid_ || d < offset_us_ || d - offset_us_ > 1000000) {
@@ -1133,7 +1242,7 @@ void VideoPipeline::pace(const EncodedPacket &pkt) {
     } else {
         offset_us_ += 2; // follow slow drift between the two clocks (~120 us/s)
     }
-    int64_t due = pkt.pts_us + offset_us_ + kCushionUs - kDecodeBudgetUs;
+    int64_t due = pkt.pts_us + offset_us_ + cushion_us - kDecodeBudgetUs;
     for (;;) {
         int64_t wait = due - now_us();
         if (wait <= 0 || wait > 500000 || !worker_run_) {
@@ -1183,117 +1292,158 @@ void VideoPipeline::decode_loop() {
 }
 
 void VideoPipeline::decode_packet(const EncodedPacket &pkt, bool present) {
-    std::lock_guard<std::mutex> lock(mu_);
-    if (!device_ || pkt.data.empty()) {
+    if (pkt.data.empty()) {
         return;
     }
-    const uint8_t *data = pkt.data.data();
-    int len = (int) pkt.data.size();
-    bool hevc = pkt.hevc;
-    if (!av_codec_ || hevc_ != hevc) {
-        if (!decode_init(hevc)) {
-            return;
+    int64_t t_start = now_us();
+    uint32_t qdepth = 0;
+    {
+        std::lock_guard<std::mutex> qlock(q_mu_);
+        qdepth = (uint32_t) q_.size();
+    }
+
+    std::function<void()> first_cb;
+    {
+        // Decode runs under dec_mu_ (NOT D3D11 mu_), so render_once(), set_scene(), and UI resize
+        // never stall waiting for FFmpeg CPU/HW decoding!
+        std::lock_guard<std::mutex> dlock(dec_mu_);
+        const uint8_t *data = pkt.data.data();
+        int len = (int) pkt.data.size();
+        bool hevc = pkt.hevc;
+        if (!av_codec_ || hevc_ != hevc) {
+            std::lock_guard<std::mutex> lock(mu_);
+            if (!device_ || !decode_init(hevc)) {
+                return;
+            }
         }
-    }
-    auto *ctx = (AVCodecContext *) av_codec_;
-    auto *avpkt = (AVPacket *) av_pkt_;
-    auto *frame = (AVFrame *) av_frame_;
-    av_packet_unref(avpkt);
-    if (av_new_packet(avpkt, len) < 0) {
-        return;
-    }
-    memcpy(avpkt->data, data, (size_t) len);
-    avpkt->pts = avpkt->dts = pkt.pts_us;
-    int send = avcodec_send_packet(ctx, avpkt);
-    if (send < 0 && send != AVERROR(EAGAIN)) {
-        decode_init(hevc);
-        ctx = (AVCodecContext *) av_codec_;
-        avpkt = (AVPacket *) av_pkt_;
-        frame = (AVFrame *) av_frame_;
-        if (!ctx || av_new_packet(avpkt, len) < 0) {
+        auto *ctx = (AVCodecContext *) av_codec_;
+        auto *avpkt = (AVPacket *) av_pkt_;
+        auto *frame = (AVFrame *) av_frame_;
+        av_packet_unref(avpkt);
+        if (av_new_packet(avpkt, len) < 0) {
             return;
         }
         memcpy(avpkt->data, data, (size_t) len);
         avpkt->pts = avpkt->dts = pkt.pts_us;
-        send = avcodec_send_packet(ctx, avpkt);
+        int send = avcodec_send_packet(ctx, avpkt);
         if (send < 0 && send != AVERROR(EAGAIN)) {
-            char es[64];
-            av_strerror(send, es, sizeof(es));
-            char line[96];
-            snprintf(line, sizeof(line), "decode send failed: %s", es);
-            append_log(line);
-            av_packet_unref(avpkt);
+            {
+                std::lock_guard<std::mutex> lock(mu_);
+                if (!device_) {
+                    av_packet_unref(avpkt);
+                    return;
+                }
+                decode_init(hevc);
+            }
+            ctx = (AVCodecContext *) av_codec_;
+            avpkt = (AVPacket *) av_pkt_;
+            frame = (AVFrame *) av_frame_;
+            if (!ctx || av_new_packet(avpkt, len) < 0) {
+                return;
+            }
+            memcpy(avpkt->data, data, (size_t) len);
+            avpkt->pts = avpkt->dts = pkt.pts_us;
+            send = avcodec_send_packet(ctx, avpkt);
+            if (send < 0 && send != AVERROR(EAGAIN)) {
+                char es[64];
+                av_strerror(send, es, sizeof(es));
+                Diagnostics::instance().log(ErrorSeverity::Recoverable, "video",
+                                            std::string("decode send failed: ") + es);
+                av_packet_unref(avpkt);
+                return;
+            }
+        }
+        av_packet_unref(avpkt);
+        if (!ctx) {
             return;
         }
-    }
-    av_packet_unref(avpkt);
-    if (!ctx) {
-        return;
-    }
-    while (avcodec_receive_frame(ctx, frame) == 0) {
-        int w = frame->width & ~1;
-        int h = frame->height & ~1;
-        if (w <= 0 || h <= 0) {
-            av_frame_unref(frame);
-            continue;
-        }
-        width_.store(w);
-        height_.store(h);
-        if (frame->format == AV_PIX_FMT_YUVJ420P || frame->color_range == AVCOL_RANGE_JPEG) {
-            if (!full_range_) {
-                full_range_ = true;
-                color_cbuf_dirty_ = true;
-            }
-        } else if (frame->color_range == AVCOL_RANGE_MPEG) {
-            if (full_range_) {
-                full_range_ = false;
-                color_cbuf_dirty_ = true;
-            }
-        }
-        if (!ensure_nv12(w, h)) {
-            av_frame_unref(frame);
-            continue;
-        }
-        if (frame->format == AV_PIX_FMT_D3D11) {
-            auto *tex = (ID3D11Texture2D *) frame->data[0];
-            intptr_t index = (intptr_t) frame->data[1];
-            if (!tex) {
+        while (avcodec_receive_frame(ctx, frame) == 0) {
+            int w = frame->width & ~1;
+            int h = frame->height & ~1;
+            if (w <= 0 || h <= 0) {
                 av_frame_unref(frame);
                 continue;
             }
-            // Decoder surfaces are padded (1080 -> 1088 and so on); copy only the visible picture.
-            D3D11_BOX box = {0, 0, 0, (UINT) w, (UINT) h, 1};
-            ctx_->CopySubresourceRegion(nv12_, 0, 0, 0, 0, tex, (UINT) index, &box);
-        } else if (frame->format == AV_PIX_FMT_NV12) {
-            if (ensure_staging(w, h)) {
-                D3D11_MAPPED_SUBRESOURCE map = {};
-                if (SUCCEEDED(ctx_->Map(staging_, 0, D3D11_MAP_WRITE, 0, &map))) {
-                    for (int y = 0; y < h; ++y) {
-                        memcpy((uint8_t *) map.pData + y * map.RowPitch, frame->data[0] + y * frame->linesize[0], w);
+            width_.store(w);
+            height_.store(h);
+            bool hw = (frame->format == AV_PIX_FMT_D3D11);
+            bool first = false;
+            bool is_full = full_range_;
+            {
+                std::lock_guard<std::mutex> lock(mu_);
+                if (!device_ || !ctx_) {
+                    av_frame_unref(frame);
+                    return;
+                }
+                if (frame->format == AV_PIX_FMT_YUVJ420P || frame->color_range == AVCOL_RANGE_JPEG) {
+                    if (!full_range_) {
+                        full_range_ = true;
+                        color_cbuf_dirty_ = true;
                     }
-                    uint8_t *dst_uv = (uint8_t *) map.pData + map.RowPitch * h;
-                    for (int y = 0; y < h / 2; ++y) {
-                        memcpy(dst_uv + y * map.RowPitch, frame->data[1] + y * frame->linesize[1], w);
+                } else if (frame->color_range == AVCOL_RANGE_MPEG) {
+                    if (full_range_) {
+                        full_range_ = false;
+                        color_cbuf_dirty_ = true;
                     }
-                    ctx_->Unmap(staging_, 0);
-                    ctx_->CopyResource(nv12_, staging_);
+                }
+                is_full = full_range_;
+                if (!ensure_nv12(w, h)) {
+                    av_frame_unref(frame);
+                    continue;
+                }
+                if (hw) {
+                    auto *tex = (ID3D11Texture2D *) frame->data[0];
+                    intptr_t index = (intptr_t) frame->data[1];
+                    if (!tex) {
+                        av_frame_unref(frame);
+                        continue;
+                    }
+                    D3D11_BOX box = {0, 0, 0, (UINT) w, (UINT) h, 1};
+                    ctx_->CopySubresourceRegion(nv12_, 0, 0, 0, 0, tex, (UINT) index, &box);
+                } else if (frame->format == AV_PIX_FMT_NV12) {
+                    if (ensure_staging(w, h)) {
+                        D3D11_MAPPED_SUBRESOURCE map = {};
+                        if (SUCCEEDED(ctx_->Map(staging_, 0, D3D11_MAP_WRITE, 0, &map))) {
+                            for (int y = 0; y < h; ++y) {
+                                memcpy((uint8_t *) map.pData + y * map.RowPitch,
+                                       frame->data[0] + y * frame->linesize[0], w);
+                            }
+                            uint8_t *dst_uv = (uint8_t *) map.pData + map.RowPitch * h;
+                            for (int y = 0; y < h / 2; ++y) {
+                                memcpy(dst_uv + y * map.RowPitch, frame->data[1] + y * frame->linesize[1], w);
+                            }
+                            ctx_->Unmap(staging_, 0);
+                            ctx_->CopyResource(nv12_, staging_);
+                        }
+                    }
+                } else if (frame->format == AV_PIX_FMT_YUV420P || frame->format == AV_PIX_FMT_YUVJ420P) {
+                    upload_yuv420(frame->data[0], frame->linesize[0], frame->data[1], frame->data[2],
+                                  frame->linesize[1], w, h);
+                }
+                if (recorder_ && frame->pts != AV_NOPTS_VALUE) {
+                    recorder_->note_clock(frame->pts, now_us());
+                }
+                src_dirty_ = true;
+                first = !has_frame_.exchange(true);
+                if (first && first_frame_fn_) {
+                    first_cb = first_frame_fn_;
                 }
             }
-        } else if (frame->format == AV_PIX_FMT_YUV420P || frame->format == AV_PIX_FMT_YUVJ420P) {
-            upload_yuv420(frame->data[0], frame->linesize[0], frame->data[1], frame->data[2], frame->linesize[1], w, h);
+            double dec_ms = (double) (now_us() - t_start) / 1000.0;
+            const char *dec_label = hevc ? (hw ? "HEVC (D3D11VA)" : "HEVC (Software)")
+                                         : (hw ? "H.264 (D3D11VA)" : "H.264 (Software)");
+            const char *cs_label = is_full ? "BT.709 Full" : "BT.709 Limited";
+            Diagnostics::instance().record_video_decode(dec_ms, w, h, hw, dec_label, cs_label, qdepth);
+
+            if (present || first) {
+                request_render();
+            }
+            av_frame_unref(frame);
         }
-        if (recorder_ && frame->pts != AV_NOPTS_VALUE) {
-            recorder_->note_clock(frame->pts, now_us()); // lines iPhone audio up with the local clock
-        }
-        src_dirty_ = true;
-        bool first = !has_frame_.exchange(true);
-        if (present || first) {
-            request_render(); // the render thread composes and shows it
-        }
-        av_frame_unref(frame);
-        if (first && first_frame_fn_) {
-            first_frame_fn_();
-        }
+    }
+    // Invoke first-frame callback outside all internal locks to prevent lock inversion.
+    if (first_cb) {
+        first_cb();
     }
 }
 
@@ -1429,29 +1579,44 @@ void VideoPipeline::render_once() {
     // Frozen: the canvas keeps the picture it had, so the window shows it and the recording repeats it (the
     // recorder fills a still screen with its last frame), while the sources update unseen underneath.
     const bool frozen = frozen_.load() && studio_.canvas_srv();
+    int64_t t_render0 = now_us();
     if (is_live || (previewing && preview_mode_ == PreviewLive)) {
         if (!frozen) {
             studio_.render(src, now);
         }
-        // 3. Recording gets the canvas exactly as composed: no window, no controls.
-        if (is_live && !frozen && recorder_ && recorder_->active()) {
+        // 3. Recording and Streaming get the composed canvas independently: no window, no controls.
+        const bool need_rec = is_live && !frozen && recorder_ && recorder_->active();
+        const bool need_sink = is_live && !frozen && (bool) canvas_sink_;
+        if (need_rec || need_sink) {
             ID3D11Texture2D *y = nullptr, *uv = nullptr;
             if (studio_.export_planes(&y, &uv)) {
-                recorder_->on_canvas(device_, ctx_, y, uv, studio_.canvas_w(), studio_.canvas_h(), now_us());
+                int64_t ts = now_us();
+                if (need_rec) {
+                    recorder_->on_canvas(device_, ctx_, y, uv, studio_.canvas_w(), studio_.canvas_h(), ts);
+                }
+                if (need_sink) {
+                    canvas_sink_(device_, ctx_, y, uv, studio_.canvas_w(), studio_.canvas_h(), ts);
+                }
             }
         }
+        int64_t t_render1 = now_us();
         // 4. The window: the canvas fitted (or, full screen with Fill, cropped) to it.
         if (is_live && rtv_ && swapchain_) {
             present(swapchain_, rtv_, hwnd_, studio_.canvas_srv(), studio_.canvas_w(), studio_.canvas_h(),
                     studio_.canvas_mips(), true, cover_.load(), true);
         }
+        int64_t t_present1 = now_us();
+        if (is_live) {
+            Diagnostics::instance().record_video_render((double) (t_render1 - t_render0) / 1000.0,
+                                                        (double) (t_present1 - t_render1) / 1000.0);
+        }
     }
 
-    // 5. The preview: an edited scene, the live canvas, or one screen as it arrives. Capped near 30 fps so
-    //    a preview left open while teaching costs little.
+    // 5. The preview: an edited scene, the live canvas, or one screen as it arrives. Capped according to power mode.
     if (previewing) {
         int64_t t = now_us();
-        if (!preview_dirty_ && t - preview_last_us_ < 33000) {
+        int64_t min_interval = Diagnostics::instance().preview_interval_us();
+        if (!preview_dirty_ && t - preview_last_us_ < min_interval) {
             preview_pending_ = true;
             return;
         }
@@ -1539,7 +1704,9 @@ void VideoPipeline::present(IDXGISwapChain1 *sc, ID3D11RenderTargetView *rtv, HW
             ctx_->Unmap(scale_cbuf_, 0);
         }
         ctx_->VSSetConstantBuffers(0, 1, &cbuf_);
-        ctx_->PSSetShader(ps_scale_, nullptr, 0);
+        ID3D11PixelShader *scale_ps =
+            (quality_profile_.load() == QualityProfile::Performance && ps_bilinear_) ? ps_bilinear_ : ps_scale_;
+        ctx_->PSSetShader(scale_ps, nullptr, 0);
         ctx_->PSSetConstantBuffers(2, 1, &scale_cbuf_);
         ctx_->PSSetShaderResources(0, 1, &srv);
         ctx_->Draw(4, 0);
@@ -1563,7 +1730,9 @@ void VideoPipeline::present(IDXGISwapChain1 *sc, ID3D11RenderTargetView *rtv, HW
         }
     }
     if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) {
-        append_log("DXGI device lost during present");
+        if (main) {
+            recover_device_locked();
+        }
     }
 }
 

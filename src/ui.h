@@ -1,38 +1,161 @@
 #pragma once
 
+#include "audio_mixer.h"
+#include "device_manager.h"
+#include "diagnostics.h"
+#include "network_monitor.h"
+#include "streamer.h"
+#include "usb_transport.h"
+
 #include <windows.h>
+#include <cstdint>
 #include <string>
 #include <vector>
 
 namespace airscreen {
 
+enum class NavTab {
+    Home = 0,
+    Devices = 1,
+    Studio = 2,
+    Recording = 3,
+    Streaming = 4,
+    Audio = 5,
+    Privacy = 6,
+    Settings = 7,
+    Count = 8,
+};
+
 enum class UiHit {
     None = 0,
-    Name,
+    NavTab,        // param = NavTab index
     Rename,
-    Fullscreen,
-    Topmost,
-    Pin,
-    Laser,
-    Dark,
-    Update,
-    Studio,
+    OpenStudio,
+    ShareComputer,
+    StopComputer,
+    ToggleRecord,
+    PauseRecord,
+    OpenRecFolder,
+    ChooseRecFolder,
+    ToggleStream,
+    EditStreamUrl,
+    EditStreamKey,
+    StreamBitrate, // param = kbps
+    ToggleFullscreen,
+    ToggleTopmost,
+    TogglePin,
+    ToggleStrictTrust,
+    ToggleLaser,
+    ToggleAnnotate,
+    ToggleMagnifier,
+    ToggleSpotlight,
+    OpenPanel,
+    OpenEditor,
+    OpenPreview,
+    SelectScene,      // param = scene index
+    SelectTransition, // param = TransitionKind
+    SelectCanvas,     // param = 1080 / 1440 / 2160
+    RecFormat,        // param = 0 MP4 / 1 MKV
+    RecCodec,         // param = 0 H264 / 1 HEVC
+    RecQuality,       // param = 0..3
+    MixerMute,        // param = MixerChannelId
+    MixerSolo,        // param = MixerChannelId
+    MixerVolDown,     // param = MixerChannelId
+    MixerVolUp,       // param = MixerChannelId
+    MixerGate,        // param = MixerChannelId
+    MixerComp,        // param = MixerChannelId
+    MixerLimiter,     // param = MixerChannelId
+    ToggleMic,
+    ToggleDesktopAudio,
+    StopAllCaptures,
+    OpenLog,
+    OpenProfiles,
+    ThemeMode,        // param = 0 Light, 1 Dark, 2 System
+    QualityProfile,   // param = 0..3
+    NetworkMode,      // param = 0..2
+    PowerMode,        // param = 0..2
+    UpdateChannel,    // param = 0 Stable, 1 Preview
+    UpdatePolicy,     // param = 0..3
+    CheckUpdates,
+    InstallUpdate,
+    FirewallRule,
+    RefreshUsb,
+    Minimize,
+    CloseApp,
+};
+
+struct HitResult {
+    UiHit kind = UiHit::None;
+    int param = 0;
+    bool operator==(const HitResult &o) const { return kind == o.kind && param == o.param; }
+    bool operator!=(const HitResult &o) const { return !(*this == o); }
+};
+
+struct UiSceneItem {
+    std::wstring name;
+    bool live = false;
 };
 
 struct UiView {
+    NavTab tab = NavTab::Home;
     std::wstring name;
     std::wstring status;
     std::wstring pin;
+    std::wstring network_hint;
     std::wstring detail;
+    std::wstring update;
     bool connected = false;
+    bool computer_live = false;
+    std::wstring computer_name;
+    bool recording = false;
+    bool rec_paused = false;
+    double rec_seconds = 0.0;
+    bool streaming = false;
     bool always_on_top = false;
     bool require_pin = false;
+    bool strict_trust = false;
     bool fullscreen = false;
     bool dark = false;
-    bool laser = false; // the laser pointer is on
-    std::wstring update; // a newer version to offer ("1.4.0"), or empty
-    int inset_right = 0;
+    int theme_mode = 2; // 0 Light, 1 Dark, 2 System
+    bool laser = false;
+    bool annotate = false;
+    bool magnifier = false;
+    bool spotlight = false;
+    bool mic_on = false;
+    bool desktop_audio_on = false;
     bool failed = false;
+    unsigned short raop_port = 7000;
+
+    // Studio & Recording config summary
+    std::vector<UiSceneItem> scenes;
+    int transition_kind = 1;
+    int canvas_h = 1440;
+    int rec_format = 0;
+    int rec_codec = 0;
+    int rec_quality = 2;
+    std::wstring rec_dir;
+    std::wstring disk_space_text;
+
+    // Streaming config & status
+    std::wstring stream_url_redacted;
+    int stream_bitrate_kbps = 6000;
+    StreamStats stream_stats;
+    IntegrationStatus integrations;
+
+    // Live diagnostics, devices, USB, and audio mixer
+    TelemetrySnapshot telemetry;
+    std::vector<DeviceSession> devices;
+    UsbDiagnostics usb;
+    ChannelConfig mixer_cfg[3];
+    ChannelMeter mixer_meter[3];
+
+    // Settings
+    int quality_profile = 2;
+    int network_mode = 1;
+    int power_mode = 1;
+    int update_channel = 0;
+    int update_policy = 1;
+    std::wstring app_data_path;
 };
 
 class ShellUi {
@@ -43,33 +166,29 @@ public:
     HICON icon32() const { return icon32_; }
     HICON icon16() const { return icon16_; }
 
-    void paint(HWND hwnd, HDC hdc, RECT client, const UiView &view, int hover);
-    UiHit hit_test(POINT pt) const;
-    RECT name_rect() const { return name_rc_; }
-    RECT edit_rect() const { return edit_rc_; }
+    void paint(HWND hwnd, HDC hdc, RECT client, const UiView &view, HitResult hover);
+    HitResult hit_test(POINT pt) const;
+    bool cursor_hand(HitResult hit) const { return hit.kind != UiHit::None; }
 
-    bool cursor_hand(UiHit hit) const;
-
-    // While idle only two things move (the breathing state dot and the floating logo). The rest is rendered once
-    // per size, state and hover into a cached picture, and the animation timer repaints just this rectangle.
-    bool animating() const { return animating_; }
-    RECT anim_rect(int i) const { return anim_rc_[i & 1]; }
+    // Minimalist UI only animates live meters/status when active; zero idle animation burn.
+    bool animating() const { return false; }
+    RECT anim_rect(int) const { return RECT{0, 0, 0, 0}; }
 
 private:
+    struct HitArea {
+        RECT rc{};
+        UiHit kind = UiHit::None;
+        int param = 0;
+    };
+
     void ensure_icons();
     void destroy_icons();
     void drop_cache();
     bool ensure_cache(HDC hdc, int w, int h);
-    void paint_still(int w, int h, const UiView &view, int hover);
+    void add_hit(float x, float y, float w, float h, UiHit kind, int param = 0);
 
     HICON icon32_ = nullptr;
     HICON icon16_ = nullptr;
-    RECT name_rc_{};
-    RECT edit_rc_{};
-    RECT btn_rc_[6]{}; // Rename, Full Screen, Always on Top, Require PIN, Laser, Open studio
-    RECT dark_rc_{};
-    RECT update_rc_{};
-    RECT client_{};
     int dpi_ = 96;
 
     HDC cache_dc_ = nullptr;
@@ -77,21 +196,8 @@ private:
     HGDIOBJ cache_old_ = nullptr;
     void *cache_bits_ = nullptr;
     int cache_w_ = 0, cache_h_ = 0;
-    std::wstring cache_key_;
-    // The field, the leaves and every shadow: what hovering never changes, kept apart so hover redraws are cheap.
-    std::vector<unsigned> base_;
-    std::wstring base_key_;
 
-    // The moving parts, placed by the still pass.
-    bool animating_ = false;
-    RECT anim_rc_[2]{};
-    bool breathe_ = false;
-    float dot_x_ = 0, dot_y_ = 0, dot_r_ = 0;
-    unsigned dot_argb_ = 0;
-    bool show_logo_ = false;
-    bool float_logo_ = false;
-    float logo_x_ = 0, logo_y_ = 0, logo_s_ = 0;
-    unsigned glow_argb_ = 0;
+    std::vector<HitArea> hits_;
 };
 
 ULONG_PTR gdiplus_startup();

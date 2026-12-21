@@ -1,6 +1,7 @@
 #pragma once
 
 #include "mic.h"
+#include "audio_mixer.h"
 
 #include <atomic>
 #include <climits>
@@ -29,10 +30,58 @@ namespace airscreen {
 // all happen on the recorder's own thread, so recording never holds up what's on screen. While recording,
 // the file is a fragmented "<name>.mp4.part", playable up to the last fragment even if AirScreen is killed
 // mid-clip; when the clip ends it is remuxed into a plain "<name>.mp4" that Windows' players open.
+struct RecordConfig {
+    enum Container { Mp4 = 0, Mkv = 1 };
+    enum VideoCodec { H264 = 0, Hevc = 1 };
+    enum AudioCodec { Aac = 0, Pcm = 1 };
+    enum QualityPreset { Low = 0, Standard = 1, High = 2, VeryHigh = 3, Custom = 4 };
+
+    Container container = Mp4;
+    VideoCodec video_codec = H264;
+    AudioCodec audio_codec = Aac;
+    QualityPreset quality = High;
+    int custom_bitrate_kbps = 0; // used when quality == Custom (> 0)
+    int audio_bitrate_kbps = 192;
+    int fps = 60;
+    std::string preferred_encoder = "auto"; // "auto" or explicit FFmpeg encoder name
+};
+
+struct EncoderInfo {
+    std::string name;
+    std::string label;
+    bool hardware = false;
+    bool hevc = false;
+    bool available = false;
+};
+
+struct RecordStats {
+    bool active = false;
+    bool paused = false;
+    double seconds = 0.0;
+    uint64_t bytes_written = 0;
+    double bitrate_kbps = 0.0;
+    uint64_t frames_dropped = 0;
+    std::string encoder;
+};
+
 class Recorder {
 public:
     Recorder();
     ~Recorder();
+
+    // About how many bytes an hour of recording takes at a canvas this tall (the encoder's target bitrate plus
+    // audio), for warning before the disk runs out.
+    static uint64_t bytes_per_hour(int canvas_h);
+    // Probes actual hardware and software encoders available on this machine.
+    static std::vector<EncoderInfo> probe_encoders();
+    // Clips a crash or power cut left behind as "<name>.mp4.part" in `dir`: each is turned into a plain MP4
+    // (or, if that fails, kept under the .mp4 name, which VLC still plays). Returns the files saved. Blocking:
+    // call it from a worker thread, and only when nothing is recording into `dir`.
+    static std::vector<std::wstring> recover_unfinished(const std::wstring &dir);
+
+    void set_config(const RecordConfig &cfg);
+    RecordConfig config() const;
+    void set_mixer(AudioMixer *mixer) { mixer_ = mixer; }
 
     // `path` is the first file; a change of canvas size continues in "<name>_2.mp4" and so on.
     bool start(const std::wstring &path);
@@ -43,6 +92,7 @@ public:
     void set_paused(bool paused);
     bool paused() const;
     double seconds() const;
+    RecordStats stats() const;
     std::wstring path() const;
     std::string last_error() const;
     std::string encoder_name() const;
@@ -54,6 +104,8 @@ public:
     void note_clock(int64_t sender_us, int64_t local_time_us);
     // Audio decode thread.
     void on_audio_pcm(const int16_t *pcm, int frames, int channels, int rate, uint64_t ntp_ns);
+    // Desktop loopback (or extra 48kHz stereo float audio source) on local QPC clock.
+    void on_extra_pcm(const float *pcm, int frames, int64_t local_time_us);
 
     // Microphone mixed into the clip's audio, e.g. to narrate a tutorial. Changing the device or turning it
     // on/off mid-clip restarts capture; gain (1.0 = as captured) applies immediately. Returns false if the
@@ -74,7 +126,8 @@ private:
         int channels = 0;
         int rate = 0;
         bool mic = false;
-        std::vector<float> fpcm; // mic: 48 kHz stereo float, gain applied
+        bool extra_audio = false; // desktop loopback: 48 kHz stereo float
+        std::vector<float> fpcm; // mic or desktop loopback: 48 kHz stereo float
     };
     struct Out;
 
@@ -129,19 +182,22 @@ private:
     int64_t prev_min_ = 0;
 
     MicCapture mic_;
+    AudioMixer *mixer_ = nullptr;
     bool mic_enabled_ = false; // guarded by life_mu_
     std::wstring mic_device_;  // guarded by life_mu_
     std::string mic_error_;    // guarded by info_mu_
     std::atomic<float> mic_gain_{1.0f};
+    std::atomic<uint64_t> bytes_written_{0};
 
     std::mutex pool_mu_;
     std::vector<std::pair<ID3D11Texture2D *, ID3D11Texture2D *>> pool_; // (Y, CbCr) staging pairs
     int pool_w_ = 0;
     int pool_h_ = 0;
     int pool_out_ = 0; // pairs of the current size handed out and not yet returned
-    ID3D11DeviceContext *ctx_ = nullptr; // borrowed from the video pipeline, used for Map on the writer thread
+    ID3D11DeviceContext *ctx_ = nullptr; // AddRef'd under pool_mu_, released on stop / destructor
 
     mutable std::mutex info_mu_;
+    RecordConfig cfg_;
     std::wstring path_;
     std::wstring cur_path_;
     std::string error_;

@@ -3,7 +3,12 @@
 #include "settings.h"
 #include "video.h"
 #include "audio.h"
+#include "audio_mixer.h"
+#include "loopback.h"
 #include "recorder.h"
+#include "network_monitor.h"
+#include "device_manager.h"
+#include "usb_transport.h"
 
 #include <atomic>
 #include <functional>
@@ -27,6 +32,8 @@ enum class UiEvent {
     RecordingStopped, // message: error text, empty when the clip closed cleanly
     ComputerReady,    // the computer screen's first picture arrived
     ComputerClosed,   // the shared window closed or the display went away
+    UsbChanged,       // USB Apple device list changed
+    DeviceBlocked,    // An unauthorized/blocked device was rejected
 };
 
 class Receiver {
@@ -43,12 +50,28 @@ public:
     void set_always_on_top_flag(bool on) { (void) on; }
     bool set_high_quality(bool on);
     void set_smooth(bool on);
+    void set_network_mode(NetworkMode mode);
+    void set_quality_profile(QualityProfile profile);
+    void set_power_mode(PowerMode mode);
+    void set_connection_policy(ConnectionPolicy policy);
+    void set_strict_trust(bool strict);
+    void set_audio_output_device(const std::wstring &device_id);
+    bool set_desktop_audio(bool enabled);
+
     // Call every few seconds from the UI thread: if the AirPlay advertisement stopped (its socket failed, or the
     // PC got a new address) it is started again, so the iPhone keeps finding this PC. False while it is down.
     bool keep_advertising();
 
     VideoPipeline &video() { return video_; }
+    AudioPipeline &audio() { return audio_; }
+    AudioMixer &mixer() { return mixer_; }
     Recorder &recorder() { return recorder_; }
+    NetworkAdaptationManager &network() { return network_; }
+    DeviceManager &devices() { return devices_; }
+    UsbTransport &usb() { return usb_; }
+    unsigned short raop_port() const { return raop_port_; }
+    bool desktop_audio_running() const { return loopback_.running(); }
+
     bool connected() const { return connected_; }
     std::string pin() const;
     std::string client_name() const;
@@ -66,7 +89,7 @@ public:
     void on_volume(float db);
     void on_flush_audio();
     void on_flush_video();
-    void on_client(const char *name);
+    bool on_client_request(const char *device_id, const char *model, const char *name);
     void on_log(int level, const char *msg);
 
 private:
@@ -87,6 +110,8 @@ private:
     std::string keyfile_;
     std::string pin_;
     std::string client_;
+    std::string client_id_;
+    std::string client_model_;
     std::atomic<bool> connected_{false};
     unsigned char pin_pw_ = 0;
 
@@ -95,11 +120,18 @@ private:
     unsigned short raop_port_ = 0;
     int adv_failures_ = 0; // restarts of the advertisement in a row that did not take
 
+    NetworkAdaptationManager network_;
+    DeviceManager devices_;
+    UsbTransport usb_;
+    AudioMixer mixer_;
+    LoopbackCapture loopback_;
+
     Recorder recorder_; // declared before the pipelines so it outlives their worker threads
     VideoPipeline video_;
     AudioPipeline audio_;
     std::mutex pin_mu_;
     uint64_t clock_offset_ = 0;
+    uint32_t net_tick_ = 0;
 };
 
 } // namespace airscreen

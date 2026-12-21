@@ -17,7 +17,17 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Install OpenSSL and Inno Setup
-        run: choco install openssl innosetup -y --no-progress
+        shell: pwsh
+        run: |
+          choco install innosetup -y --no-progress
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          # The Windows runner already has OpenSSL; the chocolatey package's download link breaks now and then.
+          if (-not (Test-Path "$env:ProgramFiles\OpenSSL\include\openssl\ssl.h") -and
+              -not (Test-Path "$env:ProgramFiles\OpenSSL-Win64\include\openssl\ssl.h")) {
+            choco install openssl -y --no-progress
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }
+          Get-ChildItem "$env:ProgramFiles\OpenSSL*\bin\libcrypto-*-x64.dll" | Select-Object -ExpandProperty FullName
 
       - name: Build
         shell: pwsh
