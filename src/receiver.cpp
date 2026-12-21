@@ -1,4 +1,5 @@
 #include "receiver.h"
+#include "diagnostics.h"
 
 #include "logger.h"
 #include "raop.h"
@@ -15,30 +16,25 @@
 #include <cstdlib>
 #include <cmath>
 #include <cstdio>
-#include <fstream>
 #include <mutex>
 
 namespace airscreen {
 namespace {
 
-std::mutex g_log_mu;
-std::ofstream g_log;
-
 void file_log(const char *msg, bool flush) {
-    std::lock_guard<std::mutex> lock(g_log_mu);
-    if (!g_log.is_open()) {
-        g_log.open(log_path(), std::ios::app);
-    }
-    if (g_log) {
-        SYSTEMTIME st = {};
-        GetLocalTime(&st);
-        char ts[32];
-        snprintf(ts, sizeof(ts), "%02u:%02u:%02u.%03u ", st.wHour, st.wMinute, st.wSecond, st.wMilliseconds);
-        g_log << ts << msg << '\n';
-        if (flush) {
-            g_log.flush();
-        }
-    }
+    Diagnostics::instance().log_raw(msg, flush);
+}
+
+int64_t now_us() {
+    static LARGE_INTEGER freq = [] {
+        LARGE_INTEGER f;
+        QueryPerformanceFrequency(&f);
+        return f;
+    }();
+    LARGE_INTEGER now;
+    QueryPerformanceCounter(&now);
+    return (int64_t) (now.QuadPart / freq.QuadPart * 1000000 +
+                      now.QuadPart % freq.QuadPart * 1000000 / freq.QuadPart);
 }
 
 Receiver *self(void *cls) {
@@ -85,10 +81,10 @@ extern "C" void cb_flush_v(void *cls) {
     self(cls)->on_flush_video();
 }
 extern "C" void cb_client(void *cls, char *deviceid, char *model, char *name, bool *admit) {
-    (void) deviceid;
-    (void) model;
-    *admit = true;
-    self(cls)->on_client(name ? name : "");
+    bool ok = self(cls)->on_client_request(deviceid ? deviceid : "", model ? model : "", name ? name : "");
+    if (admit) {
+        *admit = ok;
+    }
 }
 extern "C" int cb_codec(void *cls, video_codec_t codec) {
     (void) cls;
@@ -140,6 +136,16 @@ void parse_mac(const std::string &mac, std::vector<char> &out) {
     }
 }
 
+std::wstring utf8_to_wide(const std::string &s) {
+    if (s.empty()) {
+        return {};
+    }
+    int n = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), (int) s.size(), nullptr, 0);
+    std::wstring w((size_t) n, L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.c_str(), (int) s.size(), w.data(), n);
+    return w;
+}
+
 } // namespace
 
 Receiver::Receiver() = default;
@@ -161,27 +167,51 @@ bool Receiver::start(HWND hwnd, const Settings &settings, UiFn ui) {
         mac_ = random_mac_address();
     }
     parse_mac(mac_, hw_bytes_);
+
+    devices_.load_trust_store();
+    devices_.set_policy((ConnectionPolicy) settings_.connection_policy);
+    devices_.set_strict_trust(settings_.strict_trust);
+    network_.set_mode((NetworkMode) settings_.network_mode);
+    Diagnostics::instance().set_power_mode((PowerMode) settings_.power_mode);
+    Diagnostics::instance().set_quality_profile((QualityProfile) settings_.quality_profile);
+    audio_.set_output_device(utf8_to_wide(settings_.audio_out_device));
+
     ntp_global_init();
     on_log(LOGGER_INFO, "starting D3D11");
     if (!video_.init(hwnd_)) {
         on_log(LOGGER_ERR, "D3D11 init failed");
         return false;
     }
+    video_.set_quality_profile((QualityProfile) settings_.quality_profile);
     video_.set_first_frame_fn([this] {
         if (!connected_.load()) {
             return;
         }
-        // Keeping the PC awake is the window's job (update_keep_awake in main.cpp): it covers every way of being
-        // on air, not just the iPad, and isn't tied to this decode thread's lifetime.
         if (ui_) {
             ui_(UiEvent::VideoReady, {});
         }
     });
     video_.set_smooth(settings_.smooth);
+    recorder_.set_mixer(&mixer_);
     video_.set_recorder(&recorder_);
     audio_.set_pcm_tap([this](const int16_t *pcm, int frames, int channels, int rate, uint64_t ntp_ns) {
+        // Update live iPhone/iPad mixer meter (convert small preview slice to float for metering)
+        if (pcm && frames > 0 && channels >= 1) {
+            std::vector<float> fbuf((size_t) frames * 2);
+            for (int i = 0; i < frames; ++i) {
+                float l = pcm[i * channels] * (1.0f / 32768.0f);
+                float r = (channels > 1 ? pcm[i * channels + 1] : pcm[i * channels]) * (1.0f / 32768.0f);
+                fbuf[(size_t) i * 2] = l;
+                fbuf[(size_t) i * 2 + 1] = r;
+            }
+            mixer_.process_channel(MixerChannelId::IPad, fbuf.data(), frames);
+        }
         recorder_.on_audio_pcm(pcm, frames, channels, rate, ntp_ns);
     });
+    if (settings_.desktop_audio) {
+        set_desktop_audio(true);
+    }
+
     on_log(LOGGER_INFO, "starting mDNS");
     if (!start_dnssd()) {
         stop();
@@ -192,12 +222,23 @@ bool Receiver::start(HWND hwnd, const Settings &settings, UiFn ui) {
         stop();
         return false;
     }
+
+    // Start background USB Apple device discovery (non-blocking, reports real AMDS/PnP diagnostics).
+    usb_.start([this](const UsbDiagnostics &diag) {
+        devices_.update_usb_devices(diag);
+        if (ui_) {
+            ui_(UiEvent::UsbChanged, diag.summary);
+        }
+    });
+
     on_log(LOGGER_INFO, ("AirScreen ready as " + name_ + " mac=" + mac_).c_str());
     return true;
 }
 
 void Receiver::stop() {
     open_conns_ = 0;
+    usb_.stop();
+    loopback_.stop();
     // Goodbye first: raop_destroy calls WSACleanup, after which the mDNS goodbye can't be sent.
     if (dnssd_) {
         dnssd_unregister_raop((dnssd_t *) dnssd_);
@@ -213,6 +254,7 @@ void Receiver::stop() {
     recorder_.stop();
     audio_.stop();
     video_.set_recorder(nullptr);
+    video_.set_canvas_sink(nullptr);
     video_.shutdown();
     connected_ = false;
 }
@@ -223,13 +265,62 @@ bool Receiver::set_high_quality(bool on) {
         raop_set_plist((raop_t *) raop_, "width", display_width());
         raop_set_plist((raop_t *) raop_, "height", display_height());
     }
-    // Re-advertise so the HEVC feature bit changes; iOS picks it up on the next connection.
     return rename(name_);
 }
 
 void Receiver::set_smooth(bool on) {
     settings_.smooth = on;
     video_.set_smooth(on);
+}
+
+void Receiver::set_network_mode(NetworkMode mode) {
+    settings_.network_mode = (int) mode;
+    network_.set_mode(mode);
+    NetworkStats ns = network_.stats();
+    audio_.set_buffer_policy(ns.recommended_audio_target_ms, ns.recommended_audio_max_ms);
+    video_.set_video_cushion_us(ns.recommended_video_cushion_us);
+}
+
+void Receiver::set_quality_profile(QualityProfile profile) {
+    settings_.quality_profile = (int) profile;
+    Diagnostics::instance().set_quality_profile(profile);
+    video_.set_quality_profile(profile);
+}
+
+void Receiver::set_power_mode(PowerMode mode) {
+    settings_.power_mode = (int) mode;
+    Diagnostics::instance().set_power_mode(mode);
+}
+
+void Receiver::set_connection_policy(ConnectionPolicy policy) {
+    settings_.connection_policy = (int) policy;
+    devices_.set_policy(policy);
+}
+
+void Receiver::set_strict_trust(bool strict) {
+    settings_.strict_trust = strict;
+    devices_.set_strict_trust(strict);
+}
+
+void Receiver::set_audio_output_device(const std::wstring &device_id) {
+    audio_.set_output_device(device_id);
+}
+
+bool Receiver::set_desktop_audio(bool enabled) {
+    settings_.desktop_audio = enabled;
+    if (!enabled) {
+        loopback_.stop();
+        return true;
+    }
+    return loopback_.start(L"", [this](const float *pcm, int frames, int64_t at_us) {
+        if (!pcm || frames <= 0) {
+            return;
+        }
+        std::vector<float> buf(pcm, pcm + (size_t) frames * LoopbackCapture::kChannels);
+        if (mixer_.process_channel(MixerChannelId::Desktop, buf.data(), frames)) {
+            recorder_.on_extra_pcm(buf.data(), frames, at_us);
+        }
+    });
 }
 
 int Receiver::display_width() const {
@@ -265,8 +356,6 @@ bool Receiver::rename(const std::string &name) {
 
 bool Receiver::keep_advertising() {
     if (!raop_ || connected_.load()) {
-        // Not started; or mirroring right now, when the session's threads use the advertisement and swapping it
-        // under them is unsafe. Checked again once the iPhone disconnects.
         return true;
     }
     if (dnssd_ && dnssd_is_advertising((dnssd_t *) dnssd_)) {
@@ -276,7 +365,6 @@ bool Receiver::keep_advertising() {
         }
         return true;
     }
-    // Log the first failure and then only now and then, so a long outage doesn't fill the log.
     if (adv_failures_ == 0 || adv_failures_ % 60 == 0) {
         on_log(LOGGER_ERR, "mDNS advertisement stopped (socket error or new network address); restarting it");
     }
@@ -336,7 +424,6 @@ void Receiver::apply_features() {
     dnssd_set_airplay_features(ds, 29, 0);
     dnssd_set_airplay_features(ds, 30, 1);
     dnssd_set_airplay_features(ds, 31, 0);
-    // SupportsScreenMultiCodec: lets iOS send HEVC, which it pairs with a 4K display for a sharper stream.
     dnssd_set_airplay_features(ds, 42, settings_.high_quality ? 1 : 0);
 }
 
@@ -387,8 +474,6 @@ bool Receiver::start_raop() {
         raop_set_plist(raop, "pin", settings_.pin);
     }
 
-    // Stable ports so iOS Control Center can reconnect after a crash.
-    // tcp[0] = mirror data, tcp[1] = AirPlay HTTP (Apple TV uses 7000).
     unsigned short tcp[2] = {7100, 7000};
     unsigned short udp[3] = {7011, 6001, 6000};
     raop_set_tcp_ports(raop, tcp);
@@ -439,6 +524,7 @@ void Receiver::on_audio(void *ntp, void *data) {
     if (!a || !a->data || a->data_len <= 0) {
         return;
     }
+    network_.on_audio_packet((size_t) a->data_len, now_us());
     if (!audio_.is_running()) {
         unsigned char ct = a->ct ? a->ct : 8;
         if (!audio_.start(44100, 2, ct)) {
@@ -454,6 +540,25 @@ void Receiver::on_video(void *ntp, void *data) {
     if (!v || !v->data || v->data_len <= 0) {
         return;
     }
+    int64_t arrival = now_us();
+    int64_t sender = v->ntp_time_remote ? (int64_t) (v->ntp_time_remote / 1000) : 0;
+    network_.on_video_packet((size_t) v->data_len, arrival, sender);
+
+    if (++net_tick_ % 15 == 0) {
+        NetworkStats ns = network_.stats(arrival);
+        audio_.set_buffer_policy(ns.recommended_audio_target_ms, ns.recommended_audio_max_ms);
+        video_.set_video_cushion_us(ns.recommended_video_cushion_us);
+        Diagnostics::instance().record_network_state(ns.jitter_ms, ns.incoming_fps, ns.bitrate_kbps,
+                                                     (int) ns.quality, ns.stall_count);
+        std::string cid;
+        {
+            std::lock_guard<std::mutex> lock(pin_mu_);
+            cid = client_id_;
+        }
+        devices_.on_airplay_streaming(cid, video_.width(), video_.height(), ns.incoming_fps, audio_.is_running(),
+                                      ns.quality);
+    }
+
     video_.submit(v->data, v->data_len, v->ntp_time_remote, v->is_h265);
 }
 
@@ -462,8 +567,17 @@ void Receiver::on_conn_init() {
     if (n == 1) {
         connected_ = true;
         clock_offset_ = 0;
+        network_.reset();
+        std::string cname;
+        {
+            std::lock_guard<std::mutex> lock(pin_mu_);
+            cname = client_;
+            if (!client_id_.empty() || !client_.empty()) {
+                devices_.on_airplay_connected(client_id_, client_model_, client_);
+            }
+        }
         if (ui_) {
-            ui_(UiEvent::Connected, client_);
+            ui_(UiEvent::Connected, cname);
         }
     }
 }
@@ -472,7 +586,6 @@ void Receiver::teardown_session() {
     bool was = connected_.exchange(false);
     bool had_frame = video_.has_frame();
     on_log(LOGGER_INFO, "session teardown");
-    // A clip of the computer screen carries on without the iPad; with nothing left to show, it ends here.
     if (recorder_.active() && !video_.computer_live()) {
         recorder_.stop();
         if (ui_) {
@@ -482,10 +595,15 @@ void Receiver::teardown_session() {
     audio_.stop();
     video_.flush();
     video_.clear();
+    network_.reset();
+    Diagnostics::instance().reset_video_stream();
     {
         std::lock_guard<std::mutex> lock(pin_mu_);
+        devices_.on_airplay_disconnected(client_id_);
         pin_.clear();
         client_.clear();
+        client_id_.clear();
+        client_model_.clear();
     }
     if ((was || had_frame) && ui_) {
         ui_(UiEvent::Disconnected, {});
@@ -560,14 +678,27 @@ void Receiver::on_flush_video() {
     video_.flush();
 }
 
-void Receiver::on_client(const char *name) {
+bool Receiver::on_client_request(const char *device_id, const char *model, const char *name) {
+    std::string id = device_id ? device_id : "";
+    std::string mod = model ? model : "";
+    std::string nm = name ? name : "";
+    if (!devices_.authorize_device(id, mod, nm)) {
+        if (ui_) {
+            ui_(UiEvent::DeviceBlocked, nm.empty() ? id : nm);
+        }
+        return false;
+    }
     {
         std::lock_guard<std::mutex> lock(pin_mu_);
-        client_ = name ? name : "";
+        client_id_ = id;
+        client_model_ = mod;
+        client_ = nm;
     }
+    devices_.on_airplay_connected(id, mod, nm);
     if (ui_) {
-        ui_(UiEvent::ClientName, client_);
+        ui_(UiEvent::ClientName, nm);
     }
+    return true;
 }
 
 void Receiver::on_log(int level, const char *msg) {

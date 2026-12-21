@@ -9,6 +9,9 @@
 #include "update.h"
 #include "classroom.h"
 #include "pointer_tools.h"
+#include "streamer.h"
+#include "annotation.h"
+#include "diagnostics.h"
 #include "app/resource.h"
 #include "raop.h"
 
@@ -26,6 +29,7 @@
 #include <dwmapi.h>
 #include <dbghelp.h>
 #include <timeapi.h>
+#include <algorithm>
 #include <string>
 #include <vector>
 #include <cmath>
@@ -54,6 +58,8 @@ constexpr UINT IDM_STUDIO_OPEN = 40084;
 constexpr UINT IDM_STUDIO_CLOSE = 40085;
 constexpr UINT IDM_REC_ASK = 40086;
 constexpr UINT IDM_REC_DIR = 40087;
+constexpr UINT IDM_DASHBOARD = 40088;
+constexpr UINT kTimerDash = 11; // live telemetry & audio meter refresh for the separate Dashboard window
 constexpr UINT WM_AIR_RECOVERED = WM_APP + 4; // lParam: a new std::vector<std::wstring>, clips saved after a crash
 constexpr UINT WM_AIR_DOWNLOAD = WM_APP + 5;  // update download progress, to the update dialog
 constexpr UINT kTrayId = 1;
@@ -83,19 +89,28 @@ struct NameDlgState {
 struct App : airscreen::TeachHost {
     HWND hwnd = nullptr;
     HWND video_hwnd = nullptr;
+    HWND dash_hwnd = nullptr;
     HINSTANCE inst = nullptr;
     NOTIFYICONDATAW nid = {};
     airscreen::Settings settings_;
     airscreen::Receiver receiver;
     airscreen::ShellUi shell;
+    airscreen::ShellUi dash_shell;
+    airscreen::HitResult dash_hover{};
     bool fullscreen = false;
     bool running = true;
     bool mirroring = false; // the iPad's picture is showing
     bool start_failed = false;
-    std::wstring update_version; // a newer release ("1.4.0"), once the update check found one
+    std::wstring update_version; // a newer release ("2.0.1"), once the update check found one
     std::wstring update_url;     // its release page
+    std::wstring update_notes;
     bool balloon_update = false; // the last notification shown is the update one (a click opens its page)
-    int hover = 0;
+    airscreen::NavTab active_tab = airscreen::NavTab::Home;
+    airscreen::HitResult hover{};
+    airscreen::Streamer streamer;
+    airscreen::AnnotationOverlay annotation;
+    airscreen::IntegrationStatus integrations;
+    bool streaming = false;
     LONG windowed_style = 0;
     LONG windowed_ex = 0;
     RECT windowed_rc = {};
@@ -198,6 +213,7 @@ struct App : airscreen::TeachHost {
     void choose_computer() override;
     void stop_computer() override;
     void open_editor(bool preview_only) override { editor.open(inst, this, preview_only); }
+    void open_dashboard() override;
     void open_settings() override { airscreen::teach_settings(dialog_owner(), this); }
     void switch_profile(const std::wstring &name) override;
     void layout(airscreen::DualLayout l) override;
@@ -219,12 +235,70 @@ UINT window_dpi(HWND hwnd) {
 
 // The Windows title bar, when shown, matches the home screen: white paper, or navy in dark mode.
 void set_dark_title(HWND hwnd) {
-    BOOL dark = g_app && g_app->settings_.dark_mode;
+    BOOL dark = g_app && g_app->settings_.effective_dark_mode();
     DwmSetWindowAttribute(hwnd, 20 /* DWMWA_USE_IMMERSIVE_DARK_MODE */, &dark, sizeof(dark));
-    COLORREF caption = dark ? RGB(15, 22, 38) : RGB(255, 255, 255);
-    COLORREF text = dark ? RGB(232, 238, 247) : RGB(20, 33, 61);
+    COLORREF caption = dark ? RGB(14, 17, 23) : RGB(248, 249, 251);
+    COLORREF text = dark ? RGB(241, 245, 249) : RGB(15, 23, 42);
     DwmSetWindowAttribute(hwnd, 35 /* DWMWA_CAPTION_COLOR */, &caption, sizeof(caption));
     DwmSetWindowAttribute(hwnd, 36 /* DWMWA_TEXT_COLOR */, &text, sizeof(text));
+}
+
+void update_title(App *app);
+
+void apply_record_config(App *app) {
+    airscreen::RecordConfig cfg;
+    cfg.container = app->settings_.rec_format == 1 ? airscreen::RecordConfig::Mkv : airscreen::RecordConfig::Mp4;
+    cfg.video_codec = app->settings_.rec_codec == 1 ? airscreen::RecordConfig::Hevc : airscreen::RecordConfig::H264;
+    cfg.audio_codec =
+        app->settings_.rec_audio_codec == 1 ? airscreen::RecordConfig::Pcm : airscreen::RecordConfig::Aac;
+    cfg.quality = (airscreen::RecordConfig::QualityPreset) std::clamp(app->settings_.rec_quality, 0, 4);
+    cfg.custom_bitrate_kbps = app->settings_.rec_bitrate_kbps;
+    cfg.fps = app->settings_.rec_fps <= 30 ? 30 : 60;
+    cfg.preferred_encoder = app->settings_.rec_encoder;
+    app->receiver.recorder().set_config(cfg);
+}
+
+void toggle_streaming(App *app) {
+    if (app->streaming) {
+        app->receiver.video().set_canvas_sink(nullptr);
+        app->streamer.stop();
+        app->streaming = false;
+        update_title(app);
+        InvalidateRect(app->hwnd, nullptr, FALSE);
+        return;
+    }
+    std::string err;
+    if (!airscreen::Streamer::validate_url(app->settings_.stream_url, &err)) {
+        MessageBoxW(app->dialog_owner(),
+                    (L"Cannot start stream: " + app->utf16(err) + L"\n\nSet a valid rtmp://, rtmps://, or srt:// URL in the Streaming tab.")
+                        .c_str(),
+                    L"AirScreen Streaming", MB_OK | MB_ICONINFORMATION);
+        return;
+    }
+    airscreen::StreamConfig cfg;
+    cfg.url = app->settings_.stream_url;
+    cfg.stream_key = app->settings_.stream_key;
+    cfg.video_bitrate_kbps = app->settings_.stream_bitrate_kbps;
+    cfg.audio_bitrate_kbps = app->settings_.stream_audio_kbps;
+    cfg.keyint_sec = app->settings_.stream_keyint_sec;
+    cfg.fps = 60;
+    if (!app->streamer.start(cfg)) {
+        MessageBoxW(app->dialog_owner(), (L"Stream failed: " + app->utf16(app->streamer.stats().last_error)).c_str(),
+                    L"AirScreen Streaming", MB_OK | MB_ICONWARNING);
+        return;
+    }
+    app->streaming = true;
+    app->receiver.video().set_canvas_sink([app](ID3D11Device *dev, ID3D11DeviceContext *ctx, ID3D11Texture2D *y,
+                                                ID3D11Texture2D *uv, int w, int h, int64_t ts) {
+        app->streamer.on_canvas(dev, ctx, y, uv, w, h, ts);
+    });
+    if (!app->live()) {
+        app->receiver.video().set_studio_open(true);
+        app->studio_open = true;
+    }
+    app->receiver.video().request_render();
+    update_title(app);
+    InvalidateRect(app->hwnd, nullptr, FALSE);
 }
 
 // Without the title bar (the default), the window is only its picture: sharing it in Zoom, Teams or Meet shows
@@ -351,6 +425,7 @@ void toggle_recording(App *app) {
             return; // the choice was cancelled
         }
     }
+    apply_record_config(app);
     rec.start(path);
     app->receiver.video().request_render(); // first frame now, even if the screen is still
     app->recording = true;
@@ -612,12 +687,15 @@ void do_rename(App *app) {
 // ---- Teaching studio ----
 
 double scene_fade(App *app) {
-    return app->settings_.transition == 0 ? 0.5 : 0.0;
+    if (app->settings_.transition_kind == 0) {
+        return 0.0;
+    }
+    return std::clamp(app->settings_.transition_ms, 100, 2000) / 1000.0;
 }
 
 // Quick changes (text on/off, screens) get a short soft fade, never a jump cut, unless cuts are chosen.
 double toggle_fade(App *app) {
-    return app->settings_.transition == 0 ? 0.2 : 0.0;
+    return app->settings_.transition_kind == 0 ? 0.0 : 0.2;
 }
 
 // The countdown's text on air now, or false when none runs.
@@ -659,7 +737,8 @@ airscreen::Scene on_air_scene(App *app) {
 }
 
 void push_live(App *app, double fade) {
-    app->receiver.video().set_scene(on_air_scene(app), fade);
+    auto kind = (airscreen::TransitionKind) std::clamp(app->settings_.transition_kind, 0, 5);
+    app->receiver.video().set_scene(on_air_scene(app), fade, kind);
     app->panel.refresh();
 }
 
@@ -1145,6 +1224,9 @@ void App::prefs_changed() {
     if (editor.is_open()) {
         airscreen::hide_from_capture(editor.hwnd(), settings_.hide_controls);
     }
+    if (dash_hwnd) {
+        airscreen::hide_from_capture(dash_hwnd, settings_.hide_controls);
+    }
 }
 
 // A key pressed in one of AirScreen's windows, matched against the shortcuts. Never while typing in a box.
@@ -1244,9 +1326,10 @@ void open_update_page(App *app) {
     ShellExecuteW(nullptr, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
 }
 
-// Updates are required, so the check always runs (twice a day, and soon after start).
+// Checks GitHub Releases respecting the user's selected channel (Stable / Preview).
 void check_updates_now(App *app) {
-    airscreen::check_for_update_async(app->hwnd, WM_AIR_UPDATE, AIRSCREEN_VERSION);
+    auto ch = app->settings_.update_channel == 1 ? airscreen::UpdateChannel::Preview : airscreen::UpdateChannel::Stable;
+    airscreen::check_for_update_async(app->hwnd, WM_AIR_UPDATE, AIRSCREEN_VERSION, ch);
 }
 
 struct UpdateDlg {
@@ -1332,17 +1415,17 @@ INT_PTR CALLBACK update_dlg(HWND h, UINT msg, WPARAM w, LPARAM l) {
     return FALSE;
 }
 
-// A required update was found. Never in the middle of a lesson: while anything is on air or recording it waits,
-// and comes up as soon as nothing is. Then it's install now, or quit.
+// Presents update dialog without ever interrupting active lessons/recordings/streams
+// and without force-quitting the app when the user declines.
 void require_update(App *app) {
     if (app->required_version.empty() || app->update_dialog_open) {
         return;
     }
-    if (app->live() || app->recording || app->timer.on) {
+    if (app->live() || app->recording || app->streaming || app->timer.on) {
         if (!app->update_pending) {
             app->update_pending = true;
-            tray_balloon(app, L"AirScreen " + app->update_version + L" is required",
-                         L"It will install when you're done: nothing is interrupted while you're on air or recording.");
+            tray_balloon(app, L"AirScreen " + app->update_version + L" is available",
+                         L"Ready to install whenever you finish on air or recording.");
         }
         return;
     }
@@ -1354,9 +1437,12 @@ void require_update(App *app) {
     UpdateDlg st{app, app->required_version};
     INT_PTR r = DialogBoxParamW(app->inst, MAKEINTRESOURCEW(IDD_UPDATE), app->hwnd, update_dlg, (LPARAM) &st);
     app->update_dialog_open = false;
-    // Installing (the installer closes AirScreen and starts the new one) or declined: either way this version stops.
-    airscreen::append_log(r == IDOK ? "closing for the update" : "update declined: closing (this version is no longer supported)");
-    DestroyWindow(app->hwnd);
+    if (r == IDOK) {
+        airscreen::append_log("closing for verified update installer");
+        DestroyWindow(app->hwnd);
+    } else {
+        airscreen::append_log("update deferred by user");
+    }
 }
 
 HMENU App::app_menu() {
@@ -1383,6 +1469,8 @@ void popup_settings_menu(App *app, POINT screen_pt, bool tray) {
                     app->receiver.recorder().paused() ? L"Resume recording\tCtrl+Shift+R" : L"Pause recording\tCtrl+Shift+R");
     }
     AppendMenuW(m, MF_POPUP, (UINT_PTR) build_scene_menu(app), L"Scenes");
+    AppendMenuW(m, MF_STRING | (app->dash_hwnd && IsWindowVisible(app->dash_hwnd) ? MF_CHECKED : 0), IDM_DASHBOARD,
+                L"Open Dashboard (Audio, Stream, Settings…)\tCtrl+D");
     AppendMenuW(m, MF_STRING | (app->panel.visible() ? MF_CHECKED : 0), IDM_PANEL, L"Teaching controls\tCtrl+T");
     AppendMenuW(m, MF_STRING, IDM_TEACH_PREFS, L"Teaching settings…");
     AppendMenuW(m, MF_STRING, IDM_COMPUTER, computer ? L"Share something else on this PC…" : L"Share the computer screen…");
@@ -1436,23 +1524,130 @@ std::wstring network_hint() {
     return {};
 }
 
-void paint_idle(App *app, HDC hdc, RECT rc) {
+void paint_dashboard(App *app, HWND target, airscreen::ShellUi &ui, airscreen::HitResult hov, HDC hdc, RECT rc) {
     airscreen::UiView v;
+    v.tab = app->active_tab;
     v.name = app->utf16(app->settings_.name);
     v.status = app->overlay_status;
     v.pin = app->overlay_pin;
     v.connected = app->connected;
+    v.computer_live = app->receiver.video().computer_live();
+    v.computer_name = app->computer_name;
+    v.recording = app->recording;
+    v.rec_paused = app->recording && app->receiver.recorder().paused();
+    v.rec_seconds = app->recording ? app->receiver.recorder().seconds() : 0.0;
+    v.streaming = app->streaming;
     v.always_on_top = app->settings_.always_on_top;
     v.require_pin = app->settings_.require_pin;
+    v.strict_trust = app->settings_.strict_trust;
     v.fullscreen = app->fullscreen;
-    v.dark = app->settings_.dark_mode;
+    v.dark = app->settings_.effective_dark_mode();
+    v.theme_mode = app->settings_.theme_mode;
     v.laser = app->laser.on();
+    v.annotate = app->annotation.active();
+    v.magnifier = app->magnifier.on();
+    v.spotlight = app->spotlight.on();
+    v.mic_on = app->settings_.mic_enabled;
+    v.desktop_audio_on = app->receiver.desktop_audio_running();
     v.update = app->update_version;
     v.failed = app->start_failed;
-    v.inset_right = 0;
-    static std::wstring net = network_hint(); // adapters rarely change while the window is up
-    v.detail = net;
-    app->shell.paint(app->hwnd, hdc, rc, v, app->hover);
+    v.raop_port = app->receiver.raop_port();
+    static std::wstring net = network_hint();
+    v.network_hint = net;
+    v.detail = app->overlay_detail;
+
+    // Studio scenes & config
+    for (size_t i = 0; i < app->profile_.scenes.size() && i < 6; ++i) {
+        v.scenes.push_back({app->profile_.scenes[i].name, (int) i == app->live_});
+    }
+    v.transition_kind = app->settings_.transition_kind;
+    v.canvas_h = app->settings_.canvas_h;
+
+    // Recording config & disk info
+    v.rec_format = app->settings_.rec_format;
+    v.rec_codec = app->settings_.rec_codec;
+    v.rec_quality = app->settings_.rec_quality;
+    v.rec_dir = recordings_dir(app);
+    uint64_t fb = airscreen::free_bytes(v.rec_dir);
+    uint64_t bph = airscreen::Recorder::bytes_per_hour(app->settings_.canvas_h);
+    v.disk_space_text = fb ? (L"Available disk space: " + airscreen::format_bytes(fb) + L" (" +
+                              airscreen::format_duration(fb, bph) + L" estimated)")
+                           : L"Disk space unavailable";
+
+    // Streaming config & integrations
+    v.stream_url_redacted = app->utf16(airscreen::Streamer::redact_url(app->settings_.stream_url));
+    v.stream_bitrate_kbps = app->settings_.stream_bitrate_kbps;
+    v.stream_stats = app->streamer.stats();
+    v.integrations = app->integrations;
+
+    // Live telemetry, devices, USB, and Audio Mixer
+    v.telemetry = airscreen::Diagnostics::instance().snapshot();
+    v.devices = app->receiver.devices().list_devices();
+    v.usb = app->receiver.devices().usb_diagnostics();
+    for (int i = 0; i < 3; ++i) {
+        v.mixer_cfg[i] = app->receiver.mixer().config((airscreen::MixerChannelId) i);
+        v.mixer_meter[i] = app->receiver.mixer().meter((airscreen::MixerChannelId) i);
+    }
+
+    // Settings & Privacy paths
+    v.quality_profile = app->settings_.quality_profile;
+    v.network_mode = app->settings_.network_mode;
+    v.power_mode = app->settings_.power_mode;
+    v.update_channel = app->settings_.update_channel;
+    v.update_policy = app->settings_.update_policy;
+    v.app_data_path = airscreen::app_data_dir();
+
+    ui.paint(target, hdc, rc, v, hov);
+}
+
+void paint_idle(App *app, HDC hdc, RECT rc) {
+    paint_dashboard(app, app->hwnd, app->shell, app->hover, hdc, rc);
+}
+
+void refresh_dashboards(App *app) {
+    if (app->hwnd && !app->live()) {
+        InvalidateRect(app->hwnd, nullptr, FALSE);
+    }
+    if (app->dash_hwnd && IsWindowVisible(app->dash_hwnd)) {
+        InvalidateRect(app->dash_hwnd, nullptr, FALSE);
+    }
+}
+
+LRESULT CALLBACK dash_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam);
+
+void open_dashboard_window(App *app) {
+    if (!app->dash_hwnd) {
+        WNDCLASSEXW wc = {sizeof(wc)};
+        if (!GetClassInfoExW(app->inst, L"AirScreenDashboard", &wc)) {
+            wc.style = CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS;
+            wc.lpfnWndProc = dash_proc;
+            wc.hInstance = app->inst;
+            wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
+            wc.hIcon = app->icon;
+            wc.hIconSm = app->icon_sm;
+            wc.hbrBackground = (HBRUSH) GetStockObject(BLACK_BRUSH);
+            wc.lpszClassName = L"AirScreenDashboard";
+            RegisterClassExW(&wc);
+        }
+        app->dash_shell.startup();
+        app->dash_hwnd = CreateWindowExW(WS_EX_APPWINDOW, L"AirScreenDashboard", L"AirScreen Studio — Dashboard",
+                                         WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, 980, 660, nullptr, nullptr,
+                                         app->inst, nullptr);
+        if (!app->dash_hwnd) {
+            return;
+        }
+        set_dark_title(app->dash_hwnd);
+        airscreen::hide_from_capture(app->dash_hwnd, app->settings_.hide_controls);
+    }
+    set_dark_title(app->dash_hwnd);
+    ShowWindow(app->dash_hwnd, IsIconic(app->dash_hwnd) ? SW_RESTORE : SW_SHOW);
+    SetForegroundWindow(app->dash_hwnd);
+    SetTimer(app->dash_hwnd, kTimerDash, 200, nullptr);
+    InvalidateRect(app->dash_hwnd, nullptr, FALSE);
+}
+
+void App::open_dashboard() {
+    open_dashboard_window(this);
 }
 
 void handle_tray_cmd(App *app, UINT id) {
@@ -1501,6 +1696,14 @@ void handle_tray_cmd(App *app, UINT id) {
         break;
     case IDM_PANEL:
         app->panel.toggle();
+        break;
+    case IDM_DASHBOARD:
+        if (app->dash_hwnd && IsWindowVisible(app->dash_hwnd)) {
+            KillTimer(app->dash_hwnd, kTimerDash);
+            ShowWindow(app->dash_hwnd, SW_HIDE);
+        } else {
+            open_dashboard_window(app);
+        }
         break;
     case IDM_COMPUTER:
         app->choose_computer();
@@ -1610,42 +1813,350 @@ void handle_tray_cmd(App *app, UINT id) {
     }
 }
 
-void apply_hit(App *app, airscreen::UiHit hit) {
-    if (app->live()) {
+void apply_hit(App *app, airscreen::HitResult hit, bool from_dashboard = false) {
+    if ((!from_dashboard && app->live()) || hit.kind == airscreen::UiHit::None) {
         return;
     }
-    switch (hit) {
-    case airscreen::UiHit::Name:
-    case airscreen::UiHit::Rename:
+    using airscreen::UiHit;
+    switch (hit.kind) {
+    case UiHit::NavTab:
+        app->active_tab = (airscreen::NavTab) std::clamp(hit.param, 0, (int) airscreen::NavTab::Count - 1);
+        if (app->active_tab == airscreen::NavTab::Streaming) {
+            app->integrations = airscreen::Streamer::probe_integrations();
+        }
+        break;
+    case UiHit::Rename:
         do_rename(app);
         break;
-    case airscreen::UiHit::Fullscreen:
-        toggle_fullscreen(app);
-        break;
-    case airscreen::UiHit::Topmost:
-        handle_tray_cmd(app, IDM_TRAY_TOP);
-        break;
-    case airscreen::UiHit::Pin:
-        handle_tray_cmd(app, IDM_TRAY_PIN);
-        break;
-    case airscreen::UiHit::Laser:
-        app->run(airscreen::Action::Laser);
-        break;
-    case airscreen::UiHit::Update:
-        require_update(app);
-        return;
-    case airscreen::UiHit::Studio:
+    case UiHit::OpenStudio:
         open_studio(app);
         break;
-    case airscreen::UiHit::Dark:
-        app->settings_.dark_mode = !app->settings_.dark_mode;
+    case UiHit::ShareComputer:
+        app->choose_computer();
+        break;
+    case UiHit::StopComputer:
+        app->stop_computer();
+        break;
+    case UiHit::ToggleRecord:
+        toggle_recording(app);
+        break;
+    case UiHit::PauseRecord:
+        toggle_pause(app);
+        break;
+    case UiHit::OpenRecFolder:
+        handle_tray_cmd(app, IDM_REC_FOLDER);
+        break;
+    case UiHit::ChooseRecFolder:
+        handle_tray_cmd(app, IDM_REC_DIR);
+        break;
+    case UiHit::ToggleStream:
+        toggle_streaming(app);
+        break;
+    case UiHit::EditStreamUrl: {
+        std::wstring val = app->utf16(app->settings_.stream_url);
+        if (airscreen::prompt_text(app->hwnd, L"Stream Server URL",
+                                   L"Enter RTMP, RTMPS, or SRT server URL (e.g. rtmps://... or srt://...):", val)) {
+            app->settings_.stream_url = app->utf8(val);
+            airscreen::save_settings(app->settings_);
+        }
+        break;
+    }
+    case UiHit::EditStreamKey: {
+        std::wstring val = app->utf16(app->settings_.stream_key);
+        if (airscreen::prompt_text(app->hwnd, L"Stream Key",
+                                   L"Enter stream key (optional for SRT; masked in UI and logs):", val)) {
+            app->settings_.stream_key = app->utf8(val);
+            airscreen::save_settings(app->settings_);
+        }
+        break;
+    }
+    case UiHit::StreamBitrate:
+        app->settings_.stream_bitrate_kbps = std::clamp(hit.param, 500, 35000);
+        airscreen::save_settings(app->settings_);
+        break;
+    case UiHit::ToggleFullscreen:
+        toggle_fullscreen(app);
+        break;
+    case UiHit::ToggleTopmost:
+        handle_tray_cmd(app, IDM_TRAY_TOP);
+        break;
+    case UiHit::TogglePin:
+        handle_tray_cmd(app, IDM_TRAY_PIN);
+        break;
+    case UiHit::ToggleStrictTrust:
+        app->settings_.strict_trust = !app->settings_.strict_trust;
+        app->receiver.set_strict_trust(app->settings_.strict_trust);
+        airscreen::save_settings(app->settings_);
+        break;
+    case UiHit::ToggleLaser:
+        app->run(airscreen::Action::Laser);
+        break;
+    case UiHit::ToggleAnnotate:
+        app->annotation.set_active(app->inst, !app->annotation.active());
+        break;
+    case UiHit::ToggleMagnifier:
+        app->run(airscreen::Action::Zoom);
+        break;
+    case UiHit::ToggleSpotlight:
+        app->run(airscreen::Action::Spotlight);
+        break;
+    case UiHit::OpenPanel:
+        app->panel.toggle();
+        break;
+    case UiHit::OpenEditor:
+        app->open_editor(false);
+        break;
+    case UiHit::OpenPreview:
+        app->open_editor(true);
+        break;
+    case UiHit::SelectScene:
+        app->go_live(hit.param);
+        break;
+    case UiHit::SelectTransition:
+        app->settings_.transition_kind = std::clamp(hit.param, 0, 5);
+        app->settings_.transition = app->settings_.transition_kind == 0 ? 1 : 0;
+        airscreen::save_settings(app->settings_);
+        break;
+    case UiHit::SelectCanvas:
+        if (!app->recording) {
+            app->settings_.canvas_h = hit.param;
+            airscreen::save_settings(app->settings_);
+            app->receiver.video().set_canvas(app->settings_.canvas_h);
+        }
+        break;
+    case UiHit::RecFormat:
+        app->settings_.rec_format = std::clamp(hit.param, 0, 1);
+        airscreen::save_settings(app->settings_);
+        apply_record_config(app);
+        break;
+    case UiHit::RecCodec:
+        app->settings_.rec_codec = std::clamp(hit.param, 0, 1);
+        airscreen::save_settings(app->settings_);
+        apply_record_config(app);
+        break;
+    case UiHit::RecQuality:
+        app->settings_.rec_quality = std::clamp(hit.param, 0, 3);
+        airscreen::save_settings(app->settings_);
+        apply_record_config(app);
+        break;
+    case UiHit::MixerMute: {
+        auto id = (airscreen::MixerChannelId) std::clamp(hit.param, 0, 2);
+        auto c = app->receiver.mixer().config(id);
+        app->receiver.mixer().set_mute(id, !c.mute);
+        if (id == airscreen::MixerChannelId::IPad) {
+            app->receiver.audio().set_mute(!c.mute);
+        }
+        break;
+    }
+    case UiHit::MixerSolo: {
+        auto id = (airscreen::MixerChannelId) std::clamp(hit.param, 0, 2);
+        auto c = app->receiver.mixer().config(id);
+        app->receiver.mixer().set_solo(id, !c.solo);
+        break;
+    }
+    case UiHit::MixerVolDown:
+    case UiHit::MixerVolUp: {
+        auto id = (airscreen::MixerChannelId) std::clamp(hit.param, 0, 2);
+        auto c = app->receiver.mixer().config(id);
+        float delta = (hit.kind == UiHit::MixerVolUp) ? 0.1f : -0.1f;
+        app->receiver.mixer().set_volume(id, c.volume + delta);
+        break;
+    }
+    case UiHit::MixerGate: {
+        auto id = (airscreen::MixerChannelId) std::clamp(hit.param, 0, 2);
+        auto c = app->receiver.mixer().config(id);
+        c.fx.gate_enabled = !c.fx.gate_enabled;
+        app->receiver.mixer().set_effects(id, c.fx);
+        break;
+    }
+    case UiHit::MixerComp: {
+        auto id = (airscreen::MixerChannelId) std::clamp(hit.param, 0, 2);
+        auto c = app->receiver.mixer().config(id);
+        c.fx.compressor_enabled = !c.fx.compressor_enabled;
+        app->receiver.mixer().set_effects(id, c.fx);
+        break;
+    }
+    case UiHit::MixerLimiter: {
+        auto id = (airscreen::MixerChannelId) std::clamp(hit.param, 0, 2);
+        auto c = app->receiver.mixer().config(id);
+        c.fx.limiter_enabled = !c.fx.limiter_enabled;
+        app->receiver.mixer().set_effects(id, c.fx);
+        break;
+    }
+    case UiHit::ToggleMic:
+        toggle_mic(app);
+        break;
+    case UiHit::ToggleDesktopAudio:
+        app->receiver.set_desktop_audio(!app->receiver.desktop_audio_running());
+        app->settings_.desktop_audio = app->receiver.desktop_audio_running();
+        airscreen::save_settings(app->settings_);
+        break;
+    case UiHit::StopAllCaptures:
+        if (app->streaming) {
+            toggle_streaming(app);
+        }
+        if (app->recording) {
+            toggle_recording(app);
+        }
+        if (app->receiver.video().computer_running()) {
+            app->stop_computer();
+        }
+        if (app->receiver.desktop_audio_running()) {
+            app->receiver.set_desktop_audio(false);
+            app->settings_.desktop_audio = false;
+        }
+        if (app->settings_.mic_enabled) {
+            app->settings_.mic_enabled = false;
+            apply_mic(app);
+        }
+        airscreen::save_settings(app->settings_);
+        break;
+    case UiHit::OpenLog:
+        handle_tray_cmd(app, IDM_TRAY_LOG);
+        break;
+    case UiHit::OpenProfiles:
+        ShellExecuteW(nullptr, L"open", airscreen::app_data_dir().c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+        break;
+    case UiHit::ThemeMode:
+        app->settings_.theme_mode = std::clamp(hit.param, 0, 2);
+        app->settings_.dark_mode = app->settings_.effective_dark_mode();
         airscreen::save_settings(app->settings_);
         set_dark_title(app->hwnd);
-        InvalidateRect(app->hwnd, nullptr, FALSE);
+        if (app->dash_hwnd) {
+            set_dark_title(app->dash_hwnd);
+        }
         break;
+    case UiHit::QualityProfile:
+        app->receiver.set_quality_profile((airscreen::QualityProfile) std::clamp(hit.param, 0, 3));
+        app->settings_.quality_profile = std::clamp(hit.param, 0, 3);
+        airscreen::save_settings(app->settings_);
+        break;
+    case UiHit::NetworkMode:
+        app->receiver.set_network_mode((airscreen::NetworkMode) std::clamp(hit.param, 0, 2));
+        app->settings_.network_mode = std::clamp(hit.param, 0, 2);
+        airscreen::save_settings(app->settings_);
+        break;
+    case UiHit::PowerMode:
+        app->receiver.set_power_mode((airscreen::PowerMode) std::clamp(hit.param, 0, 2));
+        app->settings_.power_mode = std::clamp(hit.param, 0, 2);
+        airscreen::save_settings(app->settings_);
+        break;
+    case UiHit::UpdateChannel:
+        app->settings_.update_channel = std::clamp(hit.param, 0, 1);
+        airscreen::save_settings(app->settings_);
+        break;
+    case UiHit::UpdatePolicy:
+        app->settings_.update_policy = std::clamp(hit.param, 0, 3);
+        airscreen::save_settings(app->settings_);
+        break;
+    case UiHit::CheckUpdates:
+        handle_tray_cmd(app, IDM_UPDATE_AUTO);
+        break;
+    case UiHit::InstallUpdate:
+        require_update(app);
+        return;
+    case UiHit::FirewallRule:
+        handle_tray_cmd(app, IDM_TRAY_FIREWALL);
+        break;
+    case UiHit::RefreshUsb: {
+        auto diag = airscreen::UsbTransport::probe();
+        app->receiver.devices().update_usb_devices(diag);
+        break;
+    }
+    case UiHit::Minimize:
+        ShowWindow(from_dashboard && app->dash_hwnd ? app->dash_hwnd : app->hwnd, SW_MINIMIZE);
+        return;
+    case UiHit::CloseApp:
+        if (from_dashboard && app->dash_hwnd) {
+            KillTimer(app->dash_hwnd, kTimerDash);
+            ShowWindow(app->dash_hwnd, SW_HIDE);
+            return;
+        }
+        DestroyWindow(app->hwnd);
+        return;
     default:
         break;
     }
+    refresh_dashboards(app);
+}
+
+LRESULT CALLBACK dash_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
+    App *app = g_app;
+    switch (msg) {
+    case WM_PAINT: {
+        PAINTSTRUCT ps;
+        HDC hdc = BeginPaint(hwnd, &ps);
+        RECT rc;
+        GetClientRect(hwnd, &rc);
+        if (app) {
+            paint_dashboard(app, hwnd, app->dash_shell, app->dash_hover, hdc, rc);
+        }
+        EndPaint(hwnd, &ps);
+        return 0;
+    }
+    case WM_ERASEBKGND:
+        return 1;
+    case WM_GETMINMAXINFO: {
+        auto *mm = (MINMAXINFO *) lparam;
+        mm->ptMinTrackSize.x = 760;
+        mm->ptMinTrackSize.y = 520;
+        return 0;
+    }
+    case WM_MOUSEMOVE:
+        if (app) {
+            POINT pt = {GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
+            auto hov = app->dash_shell.hit_test(pt);
+            if (hov != app->dash_hover) {
+                app->dash_hover = hov;
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+            TRACKMOUSEEVENT tme = {sizeof(tme), TME_LEAVE, hwnd, 0};
+            TrackMouseEvent(&tme);
+        }
+        return 0;
+    case WM_MOUSELEAVE:
+        if (app && app->dash_hover.kind != airscreen::UiHit::None) {
+            app->dash_hover = {};
+            InvalidateRect(hwnd, nullptr, FALSE);
+        }
+        return 0;
+    case WM_SETCURSOR:
+        if (app && LOWORD(lparam) == HTCLIENT) {
+            POINT pt;
+            GetCursorPos(&pt);
+            ScreenToClient(hwnd, &pt);
+            if (app->dash_shell.cursor_hand(app->dash_shell.hit_test(pt))) {
+                SetCursor(LoadCursor(nullptr, IDC_HAND));
+                return TRUE;
+            }
+        }
+        break;
+    case WM_LBUTTONUP:
+        if (app) {
+            POINT pt = {GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
+            apply_hit(app, app->dash_shell.hit_test(pt), true);
+        }
+        return 0;
+    case WM_TIMER:
+        if (app && wparam == kTimerDash && IsWindowVisible(hwnd) && !IsIconic(hwnd)) {
+            app->receiver.mixer().decay_meters(0.2f);
+            InvalidateRect(hwnd, nullptr, FALSE);
+        }
+        return 0;
+    case WM_CLOSE:
+        // Hiding the Dashboard never interrupts mirroring, recording, or streaming.
+        KillTimer(hwnd, kTimerDash);
+        ShowWindow(hwnd, SW_HIDE);
+        return 0;
+    case WM_DESTROY:
+        KillTimer(hwnd, kTimerDash);
+        if (app) {
+            app->dash_shell.shutdown();
+            app->dash_hwnd = nullptr;
+        }
+        return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wparam, lparam);
 }
 
 LRESULT CALLBACK video_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
@@ -1742,8 +2253,8 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
             if (!IsZoomed(hwnd) && pt.y < edge) {
                 return pt.x < edge * 2 ? HTTOPLEFT : pt.x >= rc.right - edge * 2 ? HTTOPRIGHT : HTTOP;
             }
-            // Buttons on the home screen stay buttons; everything else moves the window.
-            if (!app->live() && app->shell.hit_test(pt) != airscreen::UiHit::None) {
+            // Interactive controls on the dashboard stay clickable; empty header/background drags the window.
+            if (!app->live() && app->shell.hit_test(pt).kind != airscreen::UiHit::None) {
                 return HTCLIENT;
             }
             return HTCAPTION;
@@ -1776,7 +2287,7 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
     case WM_MOUSEMOVE: {
         if (app) {
             POINT pt = {GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
-            int hov = (int) app->shell.hit_test(pt);
+            auto hov = app->shell.hit_test(pt);
             if (hov != app->hover) {
                 app->hover = hov;
                 if (!app->live()) {
@@ -1789,8 +2300,8 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
         return 0;
     }
     case WM_MOUSELEAVE:
-        if (app && app->hover) {
-            app->hover = 0;
+        if (app && app->hover.kind != airscreen::UiHit::None) {
+            app->hover = {};
             InvalidateRect(hwnd, nullptr, FALSE);
         }
         return 0;
@@ -1823,19 +2334,14 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
             KillTimer(hwnd, kTimerDisconnect);
             ipad_ended(app);
         } else if (wparam == kTimerDrift && !app->live()) {
-            // Full rate only while you're looking at it: a background window ticks at 5 fps, a minimized
-            // or hidden one not at all.
+            // Power-efficient periodic refresh only when visible & on live-meter/telemetry pages.
             static unsigned tick = 0;
-            bool front = GetForegroundWindow() == hwnd;
-            // Only the two small moving parts are repainted, each on its own, over the cached still picture; when
-            // nothing moves (mirroring, a PIN, animations turned off in Windows) nothing is redrawn at all.
-            if (app->shell.animating() && IsWindowVisible(hwnd) && !IsIconic(hwnd) && (front || ++tick % 4 == 0)) {
-                for (int i = 0; i < 2; ++i) {
-                    RECT r = app->shell.anim_rect(i);
-                    if (!IsRectEmpty(&r)) {
-                        RedrawWindow(hwnd, &r, nullptr, RDW_INVALIDATE | RDW_UPDATENOW | RDW_NOCHILDREN);
-                    }
-                }
+            app->receiver.mixer().decay_meters(0.1f);
+            bool vis = IsWindowVisible(hwnd) && !IsIconic(hwnd);
+            if (vis && (++tick % 5 == 0) &&
+                (app->active_tab == airscreen::NavTab::Audio || app->active_tab == airscreen::NavTab::Home ||
+                 app->active_tab == airscreen::NavTab::Streaming)) {
+                InvalidateRect(hwnd, nullptr, FALSE);
             }
         } else if (wparam == kTimerRec) {
             if (app->recording && !app->receiver.recorder().active()) {
@@ -1896,12 +2402,12 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
         if (app && !app->live()) {
             POINT pt = {GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
             auto hit = app->shell.hit_test(pt);
-            if (hit == airscreen::UiHit::Name || hit == airscreen::UiHit::Rename) {
+            if (hit.kind == airscreen::UiHit::Rename) {
                 do_rename(app);
                 return 0;
             }
-            if (hit != airscreen::UiHit::None) {
-                return 0; // a double-click on a tile is just two clicks; only the open field goes full screen
+            if (hit.kind != airscreen::UiHit::None) {
+                return 0;
             }
         }
         toggle_fullscreen(app);
@@ -1928,6 +2434,8 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
             toggle_mic(app);
         } else if (wparam == 'T' && ctrl) {
             app->panel.toggle();
+        } else if (wparam == 'D' && ctrl) {
+            open_dashboard_window(app);
         } else if (wparam == 'L' && ctrl) {
             app->run(airscreen::Action::Laser);
         } else if (wparam >= '1' && wparam <= '9' && !ctrl) {
@@ -2009,6 +2517,17 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
                                         L" closed, so the computer screen stopped.");
             }
             break;
+        case airscreen::UiEvent::UsbChanged:
+            if (!app->live()) {
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+            break;
+        case airscreen::UiEvent::DeviceBlocked:
+            tray_balloon(app, L"Device blocked", L"Rejected unauthorized connection from " + app->utf16(msg));
+            if (!app->live()) {
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+            break;
         case airscreen::UiEvent::VideoSize:
         case airscreen::UiEvent::ClientName:
             if (ev == airscreen::UiEvent::ClientName && !msg.empty()) {
@@ -2027,17 +2546,24 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
         }
         size_t nl = payload->find(L'\n');
         std::wstring version = payload->substr(0, nl);
-        app->update_url = nl == std::wstring::npos ? std::wstring() : payload->substr(nl + 1);
+        std::wstring rest = nl == std::wstring::npos ? std::wstring() : payload->substr(nl + 1);
+        size_t nl2 = rest.find(L'\n');
+        app->update_url = rest.substr(0, nl2);
+        app->update_notes = nl2 == std::wstring::npos ? std::wstring() : rest.substr(nl2 + 1);
         app->update_version = version;
         app->settings_.update_seen = app->utf8(version);
         airscreen::save_settings(app->settings_);
         InvalidateRect(hwnd, nullptr, FALSE);
         if (std::string(AIRSCREEN_VERSION).rfind("0.0.0", 0) == 0) {
-            return 0; // an untagged test build: told about it, never made to update
+            return 0;
         }
-        // Every newer release is required: installed now, or as soon as the lesson on air is over.
         app->required_version = app->utf8(version);
-        require_update(app);
+        if (app->settings_.update_policy == (int) airscreen::UpdatePolicy::NotifyOnly) {
+            app->balloon_update = true;
+            tray_balloon(app, L"AirScreen " + version + L" is available", L"Open Settings → Updates to install.");
+        } else if (app->settings_.update_policy != (int) airscreen::UpdatePolicy::Manual) {
+            require_update(app);
+        }
         return 0;
     }
     case MM_MCINOTIFY:
@@ -2096,10 +2622,20 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
         }
         save_now(app);
         app->editor.close();
+        if (app->dash_hwnd) {
+            DestroyWindow(app->dash_hwnd);
+            app->dash_hwnd = nullptr;
+        }
         app->laser.destroy();
+        app->annotation.destroy();
         app->magnifier.destroy();
         app->spotlight.destroy();
         app->music.stop();
+        if (app->streaming) {
+            app->receiver.video().set_canvas_sink(nullptr);
+            app->streamer.stop();
+            app->streaming = false;
+        }
         KillTimer(hwnd, kTimerClass);
         KillTimer(hwnd, kTimerFade);
         app->panel.destroy();
@@ -2371,9 +2907,13 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdline, int show) {
         // The advertisement can stop on its own (a socket error, a new address after the network changes or the
         // PC sleeps); without it the iPhone no longer lists this PC although everything else is running.
         SetTimer(app.hwnd, kTimerAdvertise, kAdvertiseMs, nullptr);
-        SetTimer(app.hwnd, kTimerUpdate, kUpdateFirstMs, nullptr);
+        if (app.settings_.update_policy != (int) airscreen::UpdatePolicy::Manual) {
+            SetTimer(app.hwnd, kTimerUpdate, kUpdateFirstMs, nullptr);
+        }
         apply_video_fill(&app);
         apply_mic(&app);
+        apply_record_config(&app);
+        app.integrations = airscreen::Streamer::probe_integrations();
         auto &video = app.receiver.video();
         video.set_computer_events([&app] { app.post_ui(airscreen::UiEvent::ComputerReady, {}); },
                                   [&app] { app.post_ui(airscreen::UiEvent::ComputerClosed, {}); });

@@ -17,7 +17,7 @@ namespace {
 constexpr int kScene = 100; // + scene index
 constexpr int kQuick = 300; // + index into the quick buttons
 constexpr int kRec = 400, kPause = 401, kStop = 402, kPreview = 403, kEdit = 404, kMore = 405, kLaser = 406, kFreeze = 407;
-constexpr int kZoom = 408, kSpot = 409, kTimer = 410, kWait = 411;
+constexpr int kZoom = 408, kSpot = 409, kTimer = 410, kWait = 411, kDash = 412;
 constexpr UINT kTimerTick = 1;
 
 enum : UINT {
@@ -669,19 +669,22 @@ void ControlPanel::layout(HDC hdc, int width) {
         }
         y += bh + dpi(14);
 
-        // Less frequent things.
-        int third = (inner - gap * 2) / 3;
+        // Less frequent things: Dashboard (Audio Mixer, Streaming, Privacy, Settings), Preview, Scene Editor, More.
+        int quarter = (inner - gap * 3) / 4;
         const struct {
             int id;
             const wchar_t *label, *tip;
-        } bottom[3] = {{kPreview, L"Preview", L"See what's on air, a scene, or a screen before showing it"},
-                       {kEdit, L"Edit scenes", L"Arrange screens, text, logos and frames in each scene"},
-                       {kMore, L"⋯", L"More: text, layouts, computer screen, settings"}};
-        for (int i = 0; i < 3; ++i) {
+        } bottom[4] = {
+            {kDash, L"Dashboard", L"Open full AirScreen Dashboard (Audio Mixer, Streaming, Diagnostics, Privacy, Settings)   (Ctrl+D)"},
+            {kPreview, L"Preview", L"See what's on air, a scene, or a screen before showing it"},
+            {kEdit, L"Edit scenes", L"Arrange screens, text, logos and frames in each scene"},
+            {kMore, L"⋯", L"More: text, layouts, computer screen, settings"},
+        };
+        for (int i = 0; i < 4; ++i) {
             Button b;
             b.id = bottom[i].id;
-            int l = pad + (third + gap) * i;
-            b.rc = {l, y, i == 2 ? pad + inner : l + third, y + bh};
+            int l = pad + (quarter + gap) * i;
+            b.rc = {l, y, i == 3 ? pad + inner : l + quarter, y + bh};
             b.label = bottom[i].label;
             b.tip = bottom[i].tip;
             buttons_.push_back(b);
@@ -986,6 +989,8 @@ void ControlPanel::click(int id) {
         host_->run(Action::ToggleRecord);
     } else if (id == kPause) {
         host_->run(Action::PauseRecord);
+    } else if (id == kDash) {
+        host_->open_dashboard();
     } else if (id == kPreview) {
         host_->open_editor(true);
     } else if (id == kEdit) {

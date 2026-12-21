@@ -108,6 +108,7 @@ public:
     virtual void choose_computer() = 0;
     virtual void stop_computer() = 0;
     virtual void open_editor(bool preview_only) = 0;
+    virtual void open_dashboard() = 0;
     virtual void open_settings() = 0;
     virtual void switch_profile(const std::wstring &name) = 0;
     virtual void layout(DualLayout l) = 0;

@@ -33,6 +33,8 @@ struct Layer {
     SourceKind source = SourceKind::IPad;
     bool fill = false;   // crop to fill the box rather than fit inside it
     bool rounded = true; // rounded corners and a soft shadow
+    float crop_l = 0, crop_t = 0, crop_r = 0, crop_b = 0; // optional source crop fractions (0..0.45)
+    float rotation = 0;  // optional layer rotation degrees (0..360)
 
     // Text
     std::wstring text;

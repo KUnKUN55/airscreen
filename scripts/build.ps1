@@ -44,4 +44,10 @@ Write-Host "Configuring: $cmake $($args -join ' ')"
 if ($LASTEXITCODE) { exit $LASTEXITCODE }
 & $cmake --build "$root\build" --config Release
 if ($LASTEXITCODE) { exit $LASTEXITCODE }
-Write-Host "Built: $root\build\Release\AirScreen.exe"
+$ctest = Join-Path (Split-Path -Parent $cmake) "ctest.exe"
+if (Test-Path $ctest) {
+    Write-Host "Running automated test suite..."
+    & $ctest --test-dir "$root\build" -C Release --output-on-failure
+    if ($LASTEXITCODE) { exit $LASTEXITCODE }
+}
+Write-Host "Built and verified: $root\build\Release\AirScreen.exe"

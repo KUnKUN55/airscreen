@@ -1,4 +1,5 @@
 #include "audio.h"
+#include "diagnostics.h"
 #include "settings.h"
 
 #ifndef WIN32_LEAN_AND_MEAN
@@ -8,6 +9,7 @@
 #include <objbase.h>
 #include <mmdeviceapi.h>
 #include <audioclient.h>
+#include <functiondiscoverykeys_devpkey.h>
 #include <mmreg.h>
 #include <cstring>
 #include <algorithm>
@@ -207,6 +209,18 @@ void AudioPipeline::set_volume(float linear) {
     volume_ = linear;
 }
 
+void AudioPipeline::set_output_device(const std::wstring &device_id) {
+    std::lock_guard<std::mutex> life(life_mu_);
+    out_device_id_ = device_id;
+}
+
+void AudioPipeline::set_buffer_policy(int target_ms, int max_ms) {
+    int t = std::clamp(target_ms, 30, 220);
+    int m = std::clamp(max_ms, t * 2, 500);
+    target_ms_.store(t);
+    max_ms_.store(m);
+}
+
 bool AudioPipeline::init_decoder(unsigned char codec_type) {
     if (codec_type == 0 || codec_type == 1) {
         pcm_passthrough_ = true;
@@ -268,7 +282,14 @@ bool AudioPipeline::init_wasapi() {
         return false;
     }
     IMMDevice *dev = nullptr;
-    hr = en->GetDefaultAudioEndpoint(eRender, eConsole, &dev);
+    if (!out_device_id_.empty()) {
+        hr = en->GetDevice(out_device_id_.c_str(), &dev);
+    } else {
+        hr = E_FAIL;
+    }
+    if (FAILED(hr) || !dev) {
+        hr = en->GetDefaultAudioEndpoint(eRender, eConsole, &dev);
+    }
     if (FAILED(hr)) {
         hr = en->GetDefaultAudioEndpoint(eRender, eMultimedia, &dev);
     }
@@ -276,6 +297,20 @@ bool AudioPipeline::init_wasapi() {
     if (FAILED(hr)) {
         alog("GetDefaultAudioEndpoint hr=0x%08lX", (unsigned long) hr);
         return false;
+    }
+    IPropertyStore *props = nullptr;
+    if (SUCCEEDED(dev->OpenPropertyStore(STGM_READ, &props)) && props) {
+        PROPVARIANT pv;
+        PropVariantInit(&pv);
+        if (SUCCEEDED(props->GetValue(PKEY_Device_FriendlyName, &pv)) && pv.vt == VT_LPWSTR && pv.pwszVal) {
+            int n = WideCharToMultiByte(CP_UTF8, 0, pv.pwszVal, -1, nullptr, 0, nullptr, nullptr);
+            if (n > 1) {
+                out_device_name_.assign((size_t) n - 1, '\0');
+                WideCharToMultiByte(CP_UTF8, 0, pv.pwszVal, -1, out_device_name_.data(), n, nullptr, nullptr);
+            }
+        }
+        PropVariantClear(&pv);
+        props->Release();
     }
     IAudioClient *client = nullptr;
     hr = dev->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, (void **) &client);
@@ -455,7 +490,7 @@ void AudioPipeline::push_pcm(const int16_t *pcm, int frames, int channels) {
     }
     size_t samples = (size_t) frames * (size_t) channels;
     size_t cap = ring_.size();
-    size_t max_keep = ms_to_samples(out_rate_, out_ch_, kMaxMs);
+    size_t max_keep = ms_to_samples(out_rate_, out_ch_, max_ms_.load());
     if (max_keep < samples) {
         max_keep = samples;
     }
@@ -464,7 +499,7 @@ void AudioPipeline::push_pcm(const int16_t *pcm, int frames, int channels) {
     }
     if (count_ + samples > max_keep) {
         // Skip back to the target depth rather than riding at max latency.
-        size_t drop = count_ + samples - ms_to_samples(out_rate_, out_ch_, kTargetMs);
+        size_t drop = count_ + samples - ms_to_samples(out_rate_, out_ch_, target_ms_.load());
         if (drop > count_) {
             drop = count_;
         }
@@ -472,7 +507,7 @@ void AudioPipeline::push_pcm(const int16_t *pcm, int frames, int channels) {
         count_ -= drop;
         dropped_ += drop;
     }
-    float vol = volume_.load();
+    float vol = muted_.load() ? 0.0f : volume_.load();
     for (size_t i = 0; i < samples; ++i) {
         int v = (int) (pcm[i] * vol);
         if (v > 32767) {
@@ -568,13 +603,32 @@ void AudioPipeline::render_thread() {
     auto *render = (IAudioRenderClient *) wasapi_render_;
     HANDLE ev = (HANDLE) wasapi_event_;
     std::vector<int16_t> tmp;
+    int tel_ticks = 0;
     while (running_) {
         WaitForSingleObject(ev, 50);
         if (!running_) {
             break;
         }
         UINT32 padding = 0;
-        if (FAILED(client->GetCurrentPadding(&padding))) {
+        HRESULT hr = client->GetCurrentPadding(&padding);
+        if (hr == (HRESULT) 0x88890004 /* AUDCLNT_E_DEVICE_INVALIDATED */) {
+            Diagnostics::instance().log(ErrorSeverity::Recoverable, "audio",
+                                        "WASAPI playback endpoint invalidated; attempting automatic recovery");
+            teardown_wasapi();
+            Sleep(250);
+            if (!running_) {
+                break;
+            }
+            if (!init_wasapi()) {
+                Sleep(500);
+                continue;
+            }
+            client = (IAudioClient *) wasapi_client_;
+            render = (IAudioRenderClient *) wasapi_render_;
+            ev = (HANDLE) wasapi_event_;
+            continue;
+        }
+        if (FAILED(hr)) {
             continue;
         }
         UINT32 avail = wasapi_frames_ > padding ? wasapi_frames_ - padding : 0;
@@ -587,11 +641,14 @@ void AudioPipeline::render_thread() {
         }
         size_t need = (size_t) avail * (size_t) out_ch_;
         tmp.resize(need);
+        double buf_ms = 0.0;
+        unsigned rebuf_snap = 0;
+        uint32_t drop_ms_snap = 0;
         {
             std::lock_guard<std::mutex> lock(mu_);
             size_t cap = ring_.size();
             size_t n = 0;
-            size_t target = ms_to_samples(out_rate_, out_ch_, kTargetMs);
+            size_t target = ms_to_samples(out_rate_, out_ch_, target_ms_.load());
             if (buffering_ && count_ >= target) {
                 // Cushion is ready; start at target depth even if a burst piled up meanwhile.
                 size_t drop = count_ - target;
@@ -616,6 +673,14 @@ void AudioPipeline::render_thread() {
             if (n < need) {
                 memset(tmp.data() + n, 0, (need - n) * sizeof(int16_t));
             }
+            size_t spms = std::max<size_t>(1, ms_to_samples(out_rate_, out_ch_, 1));
+            buf_ms = (double) count_ / (double) spms;
+            rebuf_snap = rebuffers_;
+            drop_ms_snap = (uint32_t) (dropped_ / spms);
+        }
+        if (++tel_ticks % 20 == 0) {
+            Diagnostics::instance().record_audio_state(buf_ms, (double) target_ms_.load(), rebuf_snap, drop_ms_snap,
+                                                       out_rate_, out_device_name_);
         }
         if (out_float_) {
             float *out = (float *) dest;

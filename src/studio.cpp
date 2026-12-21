@@ -172,10 +172,27 @@ float4 main(float4 pos : SV_POSITION, float2 uv : TEXCOORD) : SV_TARGET {
 }
 )";
 
-// c0 = (alpha, zoom): the scene being left, easing out and drifting a touch closer as it goes.
+// c0 = (alpha, zoom, offset_x, mode): mode 0 = crossfade/zoom, mode 1 = slide, mode 2 = fade-to-black dip.
 const char *kPsFade = R"(
 float4 main(float4 pos : SV_POSITION, float2 uv : TEXCOORD) : SV_TARGET {
+    float mode = c[0].w;
+    if (mode > 1.5) {
+        // Fade-to-black dip: first half blends old scene -> black, second half fades black out over new scene.
+        float e = 1.0 - c[0].x;
+        if (e < 0.5) {
+            float k = e * 2.0;
+            return float4(tex.SampleLevel(samp, uv, 0).rgb * (1.0 - k), 1.0);
+        }
+        return float4(0, 0, 0, (1.0 - e) * 2.0);
+    }
+    if (mode > 0.5) {
+        // Slide old scene off-screen horizontally.
+        float2 u = float2(uv.x - c[0].z, uv.y);
+        if (u.x < 0.0 || u.x > 1.0) discard;
+        return float4(tex.SampleLevel(samp, u, 0).rgb, c[0].x);
+    }
     float2 u = (uv - 0.5) / c[0].y + 0.5;
+    if (u.x < 0.0 || u.x > 1.0 || u.y < 0.0 || u.y > 1.0) discard;
     return float4(tex.SampleLevel(samp, u, 0).rgb, c[0].x);
 }
 )";
@@ -882,12 +899,15 @@ bool Studio::set_preview_size(int w, int h) {
     return true;
 }
 
-void Studio::set_scene(const Scene &scene, double now_s, double fade_s) {
-    if (fade_s > 0 && rendered_ && snap_ && canvas_.tex) {
+void Studio::set_scene(const Scene &scene, double now_s, double fade_s, TransitionKind kind) {
+    if (fade_s > 0 && kind != TransitionKind::Cut && rendered_ && snap_ && canvas_.tex) {
         ctx_->CopyResource(snap_, canvas_.tex); // fade from exactly what was last shown, mid-fade included
         fading_ = true;
         fade_start_ = now_s;
         fade_len_ = fade_s;
+        transition_ = kind;
+    } else {
+        fading_ = false;
     }
     live_ = scene;
 }
@@ -1146,6 +1166,13 @@ void Studio::draw_scene(const Scene &scene, const Sources &src, Target &t, doubl
             }
             float scale = (std::min)(rw / ((float) s.w * us), rh / ((float) s.h * vs));
             int lod = scale < 1.f ? (std::min)((int) std::floor(std::log2(1.f / scale)), s.mips - 1) : 0;
+            // Apply optional per-layer source crop fractions (0..0.45)
+            float cw_frac = (std::max)(0.05f, 1.0f - l.crop_l - l.crop_r);
+            float ch_frac = (std::max)(0.05f, 1.0f - l.crop_t - l.crop_b);
+            uo += us * l.crop_l;
+            vo += vs * l.crop_t;
+            us *= cw_frac;
+            vs *= ch_frac;
             float radius = l.rounded ? (std::min)(rw, rh) * 0.035f : 0.f;
             float shadow = l.rounded ? H * 0.035f : 0.f;
             float c[16] = {rx, ry, rw, rh, radius, shadow, (float) lod, l.opacity,
@@ -1218,7 +1245,34 @@ void Studio::render(const Sources &src, double now_s) {
             fading_ = false;
         } else {
             float e = (float) (p * p * (3 - 2 * p)); // ease in-out
-            float c[4] = {1.f - e, 1.f + 0.035f * e * (float) (fade_len_ / 0.5), 0, 0};
+            float c[4] = {1.f - e, 1.f, 0.f, 0.f};
+            switch (transition_) {
+            case TransitionKind::FadeBlack:
+                c[0] = 1.f - e;
+                c[3] = 2.f;
+                break;
+            case TransitionKind::SlideLeft:
+                c[0] = 1.f;
+                c[2] = -e;
+                c[3] = 1.f;
+                break;
+            case TransitionKind::SlideRight:
+                c[0] = 1.f;
+                c[2] = e;
+                c[3] = 1.f;
+                break;
+            case TransitionKind::Zoom:
+                c[0] = 1.f - e;
+                c[1] = 1.f + 0.18f * e;
+                c[3] = 0.f;
+                break;
+            case TransitionKind::Crossfade:
+            default:
+                c[0] = 1.f - e;
+                c[1] = 1.f + 0.035f * e * (float) (fade_len_ / 0.5);
+                c[3] = 0.f;
+                break;
+            }
             set_cb(c, 4);
             draw(ps_fade_, snap_srv_, true, false);
         }

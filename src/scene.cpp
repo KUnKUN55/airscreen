@@ -130,6 +130,14 @@ void write_scenes(std::ostream &o, const std::vector<Scene> &scenes) {
             o << "Id=" << l.id << "\nType=" << type_name(l.type) << "\nName=" << esc(l.name) << "\n";
             o << "Visible=" << (l.visible ? 1 : 0) << "\nLocked=" << (l.locked ? 1 : 0) << "\n";
             o << "Rect=" << rect << "\nOpacity=" << l.opacity << "\n";
+            if (l.rotation != 0.0f) {
+                o << "Rotation=" << l.rotation << "\n";
+            }
+            if (l.crop_l != 0.0f || l.crop_t != 0.0f || l.crop_r != 0.0f || l.crop_b != 0.0f) {
+                char crop[96];
+                snprintf(crop, sizeof(crop), "%.4f,%.4f,%.4f,%.4f", l.crop_l, l.crop_t, l.crop_r, l.crop_b);
+                o << "Crop=" << crop << "\n";
+            }
             switch (l.type) {
             case LayerType::Source:
                 o << "Source=" << (l.source == SourceKind::Computer ? "computer" : "ipad") << "\n";
@@ -397,6 +405,14 @@ bool load_profile(const std::wstring &name, Profile &out, std::string *err) {
                 sscanf(v.c_str(), "%f,%f,%f,%f", &l.x, &l.y, &l.w, &l.h);
             } else if (k == "Opacity") {
                 l.opacity = clampf(f, 0, 1);
+            } else if (k == "Rotation") {
+                l.rotation = f;
+            } else if (k == "Crop") {
+                sscanf(v.c_str(), "%f,%f,%f,%f", &l.crop_l, &l.crop_t, &l.crop_r, &l.crop_b);
+                l.crop_l = clampf(l.crop_l, 0, 0.45f);
+                l.crop_t = clampf(l.crop_t, 0, 0.45f);
+                l.crop_r = clampf(l.crop_r, 0, 0.45f);
+                l.crop_b = clampf(l.crop_b, 0, 0.45f);
             } else if (k == "Source") {
                 l.source = v == "computer" ? SourceKind::Computer : SourceKind::IPad;
             } else if (k == "Fill") {

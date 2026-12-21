@@ -1,6 +1,7 @@
 #pragma once
 
 #include "capture.h"
+#include "diagnostics.h"
 #include "studio.h"
 #include "laser.h"
 
@@ -42,13 +43,19 @@ public:
     // Smooth: hold each frame until its place on the sender's clock (plus a small cushion) so Wi-Fi jitter
     // doesn't reach the screen. Off: show every frame the moment it decodes, for the lowest latency.
     void set_smooth(bool on) { smooth_.store(on); }
+    void set_video_cushion_us(int64_t us) { video_cushion_us_.store(us); }
+    void set_quality_profile(QualityProfile p) { quality_profile_.store(p); }
     void set_recorder(Recorder *rec);
+    // Optional secondary canvas sink (e.g. live RTMP/SRT Streamer), independent from Recorder.
+    using CanvasSink = std::function<void(ID3D11Device *, ID3D11DeviceContext *, ID3D11Texture2D *, ID3D11Texture2D *,
+                                          int, int, int64_t)>;
+    void set_canvas_sink(CanvasSink sink);
 
     // Studio: what the window shows and clips record is a 16:9 canvas holding the live scene (see Studio).
     void set_canvas(int canvas_h);
-    // Makes `scene` live, cross-fading for `fade_s` seconds (0 cuts). The text and pictures it needs are drawn
+    // Makes `scene` live, transitioning for `fade_s` seconds (0 cuts). The text and pictures it needs are drawn
     // first, here on the calling thread, so the render thread never waits on GDI+.
-    void set_scene(const Scene &scene, double fade_s);
+    void set_scene(const Scene &scene, double fade_s, TransitionKind kind = TransitionKind::Crossfade);
     // Asks the render thread for a fresh frame (new picture, resize, scene change, recording start).
     void request_render();
     // The iPad's session ended: its picture goes; the computer screen, if shared, carries on.
@@ -108,6 +115,7 @@ private:
     bool create_device();
     bool create_swapchain(HWND hwnd, bool main, IDXGISwapChain1 **sc, ID3D11RenderTargetView **rtv);
     bool create_pipeline();
+    bool recover_device_locked();
     bool ensure_nv12(int w, int h);
     bool ensure_rgba(int w, int h);
     bool ensure_staging(int w, int h);
@@ -133,8 +141,9 @@ private:
     IDXGISwapChain1 *swapchain_ = nullptr;
     ID3D11RenderTargetView *rtv_ = nullptr;
     ID3D11VertexShader *vs_ = nullptr;
-    ID3D11PixelShader *ps_ = nullptr;       // NV12 -> RGB
-    ID3D11PixelShader *ps_scale_ = nullptr; // RGB -> screen, bicubic
+    ID3D11PixelShader *ps_ = nullptr;          // NV12 -> RGB
+    ID3D11PixelShader *ps_scale_ = nullptr;    // RGB -> screen, Catmull-Rom bicubic
+    ID3D11PixelShader *ps_bilinear_ = nullptr; // RGB -> screen, fast bilinear (Performance profile)
     ID3D11InputLayout *layout_ = nullptr;
     ID3D11Buffer *vb_ = nullptr;
     ID3D11SamplerState *sampler_ = nullptr;
@@ -174,11 +183,15 @@ private:
     std::atomic<bool> has_frame_{false};
     std::atomic<bool> cover_{false};
     std::atomic<bool> smooth_{false};
+    std::atomic<int64_t> video_cushion_us_{60000};
+    std::atomic<QualityProfile> quality_profile_{QualityProfile::HighQuality};
     std::atomic<bool> frozen_{false};
     std::atomic<bool> studio_open_{false};
-    std::mutex mu_;
+    std::mutex mu_;     // D3D11 device, textures, studio, swapchains
+    std::mutex dec_mu_; // FFmpeg decoder context (separate from mu_ so decode never stalls render)
     std::function<void()> first_frame_fn_;
     Recorder *recorder_ = nullptr; // guarded by mu_
+    CanvasSink canvas_sink_;       // guarded by mu_
     Studio studio_;                // guarded by mu_
     bool src_dirty_ = false;       // nv12_ holds a picture not yet converted for the studio; guarded by mu_
 

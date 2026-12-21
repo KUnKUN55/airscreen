@@ -1,14 +1,17 @@
-/* Updates: one HTTPS GET of the GitHub "latest release" endpoint on a worker thread to learn whether a newer
- * version is out. Newer releases are required: when the teacher isn't on air, AirScreen downloads that release's
- * installer from this project's own GitHub release, checks its SHA-256 against the release's SHA256SUMS.txt
- * (built and published by GitHub Actions), and only then runs it. */
+/* Updates: verified HTTPS GitHub Releases integration supporting Stable & Preview channels,
+ * user-controlled policies (Auto, Notify, Manual), strict SHA-256 verification, downgrade protection,
+ * user-isolated download directory (%LOCALAPPDATA%\AirScreen\Updates), and Windows Authenticode inspection. */
 
 #include "update.h"
+#include "diagnostics.h"
 #include "settings.h"
 
 #include <winhttp.h>
 #include <bcrypt.h>
 #include <shellapi.h>
+#include <shlobj.h>
+#include <wintrust.h>
+#include <softpub.h>
 #include <algorithm>
 #include <cctype>
 #include <cstdio>
@@ -21,6 +24,7 @@
 #pragma comment(lib, "winhttp.lib")
 #pragma comment(lib, "bcrypt.lib")
 #pragma comment(lib, "shell32.lib")
+#pragma comment(lib, "wintrust.lib")
 
 namespace airscreen {
 namespace {
@@ -29,7 +33,7 @@ std::vector<int> parse_version(const std::string &v) {
     std::vector<int> out;
     size_t i = 0;
     while (i < v.size() && !isdigit((unsigned char) v[i])) {
-        ++i; // "v1.3.0"
+        ++i; // "v2.0.0"
     }
     while (i < v.size() && isdigit((unsigned char) v[i])) {
         int n = 0;
@@ -50,8 +54,7 @@ std::vector<int> parse_version(const std::string &v) {
     return out;
 }
 
-// The string value of `"key": "..."` in a small, well-formed JSON object (GitHub's release record).
-std::string json_string(const std::string &body, const char *key) {
+std::string json_string(const std::string &body, const char *key, size_t max_len = 512) {
     std::string k = std::string("\"") + key + "\"";
     size_t p = body.find(k);
     if (p == std::string::npos) {
@@ -66,10 +69,19 @@ std::string json_string(const std::string &body, const char *key) {
         return {};
     }
     std::string out;
-    for (size_t i = p + 1; i < body.size() && out.size() < 512; ++i) {
+    for (size_t i = p + 1; i < body.size() && out.size() < max_len; ++i) {
         char c = body[i];
         if (c == '\\' && i + 1 < body.size()) {
-            out += body[++i];
+            char next = body[++i];
+            if (next == 'n') {
+                out += '\n';
+            } else if (next == 'r') {
+                // skip
+            } else if (next == 't') {
+                out += '\t';
+            } else {
+                out += next;
+            }
         } else if (c == '"') {
             return out;
         } else {
@@ -89,12 +101,37 @@ std::wstring widen(const std::string &s) {
     return w;
 }
 
-bool fetch_latest(const std::string &current, std::string &body) {
+std::string narrow_utf8(const std::wstring &w) {
+    if (w.empty()) {
+        return {};
+    }
+    int n = WideCharToMultiByte(CP_UTF8, 0, w.data(), (int) w.size(), nullptr, 0, nullptr, nullptr);
+    std::string s((size_t) n, '\0');
+    WideCharToMultiByte(CP_UTF8, 0, w.data(), (int) w.size(), s.data(), n, nullptr, nullptr);
+    return s;
+}
+
+std::wstring safe_update_dir() {
+    wchar_t base[MAX_PATH] = {};
+    if (SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_LOCAL_APPDATA, nullptr, SHGFP_TYPE_CURRENT, base))) {
+        std::wstring d1 = std::wstring(base) + L"\\AirScreen";
+        CreateDirectoryW(d1.c_str(), nullptr);
+        std::wstring d2 = d1 + L"\\Updates";
+        CreateDirectoryW(d2.c_str(), nullptr);
+        return d2;
+    }
+    wchar_t tmp[MAX_PATH] = {};
+    GetTempPathW(MAX_PATH, tmp);
+    std::wstring dir = std::wstring(tmp) + L"AirScreenUpdate";
+    CreateDirectoryW(dir.c_str(), nullptr);
+    return dir;
+}
+
+bool fetch_release_json(const std::string &current, UpdateChannel channel, std::string &body) {
     std::wstring agent = L"AirScreen/" + widen(current);
     HINTERNET session = WinHttpOpen(agent.c_str(), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME,
                                     WINHTTP_NO_PROXY_BYPASS, 0);
     if (!session) {
-        // Windows before 8.1 has no automatic proxy type.
         session = WinHttpOpen(agent.c_str(), WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME,
                               WINHTTP_NO_PROXY_BYPASS, 0);
     }
@@ -103,8 +140,11 @@ bool fetch_latest(const std::string &current, std::string &body) {
     }
     WinHttpSetTimeouts(session, 10000, 10000, 10000, 15000);
     bool ok = false;
+    const wchar_t *endpoint = (channel == UpdateChannel::Preview)
+                                  ? L"/repos/KUnKUN55/airscreen/releases?per_page=1"
+                                  : L"/repos/KUnKUN55/airscreen/releases/latest";
     HINTERNET conn = WinHttpConnect(session, L"api.github.com", INTERNET_DEFAULT_HTTPS_PORT, 0);
-    HINTERNET req = conn ? WinHttpOpenRequest(conn, L"GET", L"/repos/KUnKUN55/airscreen/releases/latest", nullptr,
+    HINTERNET req = conn ? WinHttpOpenRequest(conn, L"GET", endpoint, nullptr,
                                               WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE)
                          : nullptr;
     if (req && WinHttpSendRequest(req, L"Accept: application/vnd.github+json\r\n", (DWORD) -1L,
@@ -129,13 +169,13 @@ bool fetch_latest(const std::string &current, std::string &body) {
             ok = !body.empty();
         } else {
             char msg[64];
-            snprintf(msg, sizeof(msg), "update check: GitHub answered %lu", (unsigned long) status);
-            append_log(msg);
+            snprintf(msg, sizeof(msg), "GitHub answered HTTP %lu", (unsigned long) status);
+            Diagnostics::instance().log(ErrorSeverity::Warning, "update", msg);
         }
     } else {
         char msg[64];
-        snprintf(msg, sizeof(msg), "update check: no connection (error %lu)", (unsigned long) GetLastError());
-        append_log(msg);
+        snprintf(msg, sizeof(msg), "No connection to update server (error %lu)", (unsigned long) GetLastError());
+        Diagnostics::instance().log(ErrorSeverity::Info, "update", msg);
     }
     if (req) {
         WinHttpCloseHandle(req);
@@ -147,8 +187,6 @@ bool fetch_latest(const std::string &current, std::string &body) {
     return ok;
 }
 
-// GET https://github.com<path> (following GitHub's redirect to its download host), into `out` or a file.
-// `progress` gets the percent done when the size is known.
 bool https_get(const std::wstring &path, std::string *out, HANDLE file, const std::function<void(int)> &progress,
                std::string &err) {
     HINTERNET session = WinHttpOpen(L"AirScreen-Updater", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME,
@@ -162,7 +200,10 @@ bool https_get(const std::wstring &path, std::string *out, HANDLE file, const st
         return false;
     }
     WinHttpSetTimeouts(session, 15000, 15000, 15000, 30000);
-    // Redirects are followed, but never from HTTPS down to plain HTTP (WinHTTP's default policy).
+    // Explicitly enforce TLS-only redirects (never downgrade HTTPS to HTTP).
+    DWORD redir = WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP;
+    WinHttpSetOption(session, WINHTTP_OPTION_REDIRECT_POLICY, &redir, sizeof(redir));
+
     HINTERNET conn = WinHttpConnect(session, L"github.com", INTERNET_DEFAULT_HTTPS_PORT, 0);
     HINTERNET req = conn ? WinHttpOpenRequest(conn, L"GET", path.c_str(), nullptr, WINHTTP_NO_REFERER,
                                               WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE)
@@ -243,7 +284,6 @@ bool https_get(const std::wstring &path, std::string *out, HANDLE file, const st
     return ok;
 }
 
-// Lower-case hex SHA-256 of a file, empty on failure.
 std::string sha256_file(const std::wstring &path) {
     BCRYPT_ALG_HANDLE alg = nullptr;
     BCRYPT_HASH_HANDLE hash = nullptr;
@@ -278,22 +318,118 @@ std::string sha256_file(const std::wstring &path) {
 
 } // namespace
 
+bool is_valid_version_string(const std::string &v) {
+    if (v.empty() || v.size() > 32) {
+        return false;
+    }
+    bool has_digit = false;
+    for (char c : v) {
+        if (isdigit((unsigned char) c)) {
+            has_digit = true;
+        } else if (c != '.') {
+            return false;
+        }
+    }
+    return has_digit && v.front() != '.' && v.back() != '.' && v.find("..") == std::string::npos;
+}
+
+bool is_trusted_release_url(const std::string &url) {
+    const std::string prefix = "https://github.com/KUnKUN55/airscreen/releases/";
+    return url.compare(0, prefix.size(), prefix) == 0;
+}
+
+std::string parse_sha256_entry(const std::string &sums_text, const std::string &filename) {
+    if (filename.empty()) {
+        return {};
+    }
+    size_t pos = 0;
+    while (pos < sums_text.size()) {
+        size_t eol = sums_text.find('\n', pos);
+        std::string line = (eol == std::string::npos) ? sums_text.substr(pos) : sums_text.substr(pos, eol - pos);
+        if (!line.empty() && line.back() == '\r') {
+            line.pop_back();
+        }
+        // Standard sha256sum format: "<64-hex>  <filename>" or "<64-hex> *<filename>"
+        if (line.size() >= 66) {
+            std::string hash = line.substr(0, 64);
+            bool all_hex = true;
+            for (char &c : hash) {
+                if (!isxdigit((unsigned char) c)) {
+                    all_hex = false;
+                    break;
+                }
+                c = (char) tolower((unsigned char) c);
+            }
+            if (all_hex && (line[64] == ' ' || line[64] == '\t')) {
+                size_t name_start = 64;
+                while (name_start < line.size() && (line[name_start] == ' ' || line[name_start] == '\t' || line[name_start] == '*')) {
+                    ++name_start;
+                }
+                if (line.substr(name_start) == filename) {
+                    return hash;
+                }
+            }
+        }
+        if (eol == std::string::npos) {
+            break;
+        }
+        pos = eol + 1;
+    }
+    return {};
+}
+
+SignatureCheckResult verify_authenticode_signature(const std::wstring &file_path) {
+    SignatureCheckResult res;
+    WINTRUST_FILE_INFO fi = {};
+    fi.cbStruct = sizeof(fi);
+    fi.pcwszFilePath = file_path.c_str();
+
+    WINTRUST_DATA wd = {};
+    wd.cbStruct = sizeof(wd);
+    wd.dwUIChoice = WTD_UI_NONE;
+    wd.fdwRevocationChecks = WTD_REVOKE_NONE;
+    wd.dwUnionChoice = WTD_CHOICE_FILE;
+    wd.pFile = &fi;
+    wd.dwStateAction = WTD_STATEACTION_VERIFY;
+    wd.dwProvFlags = WTD_SAFER_FLAG;
+
+    GUID action = WINTRUST_ACTION_GENERIC_VERIFY_V2;
+    LONG status = WinVerifyTrust(nullptr, &action, &wd);
+    wd.dwStateAction = WTD_STATEACTION_CLOSE;
+    WinVerifyTrust(nullptr, &action, &wd);
+
+    if (status == ERROR_SUCCESS) {
+        res.signed_valid = true;
+        res.summary = "Valid Authenticode signature";
+    } else if (status == TRUST_E_NOSIGNATURE) {
+        res.signed_valid = false;
+        res.summary = "Unsigned installer (verified via SHA-256 checksum over TLS)";
+    } else {
+        res.signed_valid = false;
+        char buf[96];
+        snprintf(buf, sizeof(buf), "Signature verification status 0x%08lX", (unsigned long) status);
+        res.summary = buf;
+    }
+    return res;
+}
+
 void download_update_async(HWND hwnd, UINT msg, const std::string &version) {
     try {
         std::thread([hwnd, msg, version] {
             auto fail = [&](const std::string &why) {
-                append_log(("update download failed: " + why).c_str());
+                Diagnostics::instance().log(ErrorSeverity::Warning, "update", "update download failed: " + why, why);
                 auto *s = new std::wstring(widen(why));
                 if (!PostMessageW(hwnd, msg, kUpdateFailed, (LPARAM) s)) {
                     delete s;
                 }
             };
-            // Only digits and dots: the version goes into a URL and a file name.
-            for (char c : version) {
-                if (!isdigit((unsigned char) c) && c != '.') {
-                    fail("unexpected version number");
-                    return;
-                }
+            if (!is_valid_version_string(version)) {
+                fail("unexpected version number");
+                return;
+            }
+            if (!version_newer(version, AIRSCREEN_VERSION)) {
+                fail("refused downgrade or duplicate version");
+                return;
             }
             std::wstring v = widen(version);
             std::wstring base = L"/KUnKUN55/airscreen/releases/download/v" + v + L"/";
@@ -303,27 +439,16 @@ void download_update_async(HWND hwnd, UINT msg, const std::string &version) {
                 fail("checksums: " + err);
                 return;
             }
-            // "<64 hex>  AirScreen-Setup-1.4.0.exe"
-            std::string want, file_name(name.begin(), name.end());
-            size_t at = sums.find(file_name);
-            if (at != std::string::npos) {
-                size_t line = sums.rfind('\n', at);
-                line = line == std::string::npos ? 0 : line + 1;
-                want = sums.substr(line, 64);
-            }
+            std::string file_name = narrow_utf8(name);
+            std::string want = parse_sha256_entry(sums, file_name);
             if (want.size() != 64) {
-                fail("the release has no checksum for its installer");
+                fail("the release has no valid SHA-256 checksum for its installer");
                 return;
             }
-            for (auto &c : want) {
-                c = (char) tolower((unsigned char) c);
-            }
-            wchar_t tmp[MAX_PATH];
-            GetTempPathW(MAX_PATH, tmp);
-            std::wstring dir = std::wstring(tmp) + L"AirScreenUpdate";
-            CreateDirectoryW(dir.c_str(), nullptr);
+            std::wstring dir = safe_update_dir();
             std::wstring path = dir + L"\\" + name;
-            HANDLE f = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+            std::wstring tmp_path = path + L".part";
+            HANDLE f = CreateFileW(tmp_path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
             if (f == INVALID_HANDLE_VALUE) {
                 fail("couldn't save the download");
                 return;
@@ -333,30 +458,38 @@ void download_update_async(HWND hwnd, UINT msg, const std::string &version) {
                                 err);
             CloseHandle(f);
             if (!ok) {
-                DeleteFileW(path.c_str());
+                DeleteFileW(tmp_path.c_str());
                 fail("installer: " + err);
                 return;
             }
-            std::string got = sha256_file(path);
+            std::string got = sha256_file(tmp_path);
             if (got != want) {
-                DeleteFileW(path.c_str());
-                fail("the installer didn't match its published checksum, so it wasn't run");
+                DeleteFileW(tmp_path.c_str());
+                fail("the installer failed SHA-256 verification and was deleted");
                 return;
             }
-            append_log(("update downloaded and verified: " + version).c_str());
+            if (!MoveFileExW(tmp_path.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+                DeleteFileW(tmp_path.c_str());
+                fail("couldn't finalize the verified installer");
+                return;
+            }
+            SignatureCheckResult sig = verify_authenticode_signature(path);
+            Diagnostics::instance().log(ErrorSeverity::Info, "update",
+                                        "update verified (" + version + "): " + sig.summary);
             auto *s = new std::wstring(path);
             if (!PostMessageW(hwnd, msg, kUpdateReady, (LPARAM) s)) {
                 delete s;
             }
         }).detach();
     } catch (...) {
-        append_log("update download: could not start a thread");
+        Diagnostics::instance().log(ErrorSeverity::Warning, "update", "could not start update download thread");
     }
 }
 
 bool run_installer(const std::wstring &path) {
-    // Silent: no wizard pages. It closes AirScreen if still running, installs over it (settings, scenes and clips
-    // live in %APPDATA% and Videos, so nothing is lost) and starts the new version.
+    if (!is_safe_file_path(path)) {
+        return false;
+    }
     HINSTANCE r = ShellExecuteW(nullptr, L"open", path.c_str(),
                                 L"/SILENT /SUPPRESSMSGBOXES /NORESTART /CLOSEAPPLICATIONS", nullptr, SW_SHOWNORMAL);
     return (INT_PTR) r > 32;
@@ -377,32 +510,34 @@ bool version_newer(const std::string &candidate, const std::string &current) {
     return false;
 }
 
-void check_for_update_async(HWND hwnd, UINT msg, const std::string &current) {
+void check_for_update_async(HWND hwnd, UINT msg, const std::string &current, UpdateChannel channel) {
     try {
-        std::thread([hwnd, msg, current] {
+        std::thread([hwnd, msg, current, channel] {
             std::string body;
-            if (!fetch_latest(current, body)) {
+            if (!fetch_release_json(current, channel, body)) {
                 return;
             }
             std::string tag = json_string(body, "tag_name");
             std::string url = json_string(body, "html_url");
-            // Only ever point at this project's own release pages.
-            const std::string prefix = "https://github.com/KUnKUN55/airscreen/releases/";
-            if (url.compare(0, prefix.size(), prefix) != 0) {
+            std::string notes = json_string(body, "body", 1024);
+            if (!is_trusted_release_url(url)) {
                 url = "https://github.com/KUnKUN55/airscreen/releases/latest";
             }
             if (tag.empty() || !version_newer(tag, current)) {
                 return;
             }
             std::string v = tag[0] == 'v' || tag[0] == 'V' ? tag.substr(1) : tag;
-            append_log(("update check: " + v + " is available").c_str());
-            auto *payload = new std::wstring(widen(v) + L"\n" + widen(url));
+            if (!is_valid_version_string(v)) {
+                return;
+            }
+            Diagnostics::instance().log(ErrorSeverity::Info, "update", v + " is available");
+            auto *payload = new std::wstring(widen(v) + L"\n" + widen(url) + L"\n" + widen(notes));
             if (!IsWindow(hwnd) || !PostMessageW(hwnd, msg, 0, (LPARAM) payload)) {
                 delete payload;
             }
         }).detach();
     } catch (...) {
-        append_log("update check: could not start a thread");
+        Diagnostics::instance().log(ErrorSeverity::Warning, "update", "could not start update check thread");
     }
 }
 
